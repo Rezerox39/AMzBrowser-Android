@@ -175,7 +175,6 @@ import com.amz.browser.ui.theme.AnimationSpeed
 import com.amz.browser.ui.theme.LocalAMzPalette
 import com.amz.browser.ui.theme.ThemeMode
 import dev.chrisbanes.haze.HazeState
-import dev.chrisbanes.haze.hazeSource
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.net.URI
@@ -522,12 +521,9 @@ fun AMzBrowserRoot(
     ) {
         ProvideTiltSensor(enabled = settings.gyroTilt) {
             val palette = LocalAMzPalette.current
-            val baseHazeState = remember { HazeState() }
-            // Never sample the live WebView for backdrop blur: it produces grey
-            // and black frames when the surface is reallocated. When a page is
-            // loaded we hand null to every GlassSurface, so only the app-drawn
-            // aurora is ever blurred.
-            val hazeState: HazeState? = if (activeTab.url.isBlank()) baseHazeState else null
+            // Liquid Glass is shader-free: no backdrop is sampled at all. The
+            // HazeState type is kept in signatures for source compatibility.
+            val hazeState: HazeState? = null
             val fingerTracker = remember { FingerTracker() }
 
             val measuredPanelHeight = with(density) { panelHeightPx.toDp() }
@@ -564,12 +560,7 @@ fun AMzBrowserRoot(
                         .imePadding()
                 ) {
                     if (activeTab.url.isBlank()) {
-                        // Only the app-drawn aurora is a blur source.
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .hazeSource(baseHazeState)
-                        ) {
+                        Box(modifier = Modifier.fillMaxSize()) {
                             AuroraBackground(fingerTracker = fingerTracker)
                         }
                         AMzStartPage(
@@ -1309,7 +1300,9 @@ private fun AMzFloatingNavPanel(
         state = target
         suggestions = emptyList()
         keyboard?.hide()
-        focusRequester.freeFocus()
+        // The field can be removed by a recomposition while a keyboard action
+        // is firing; freeFocus() must never turn navigation into a crash.
+        runCatching { focusRequester.freeFocus() }
     }
 
     fun submit(text: String) {
@@ -1425,8 +1418,12 @@ private fun AMzFloatingNavPanel(
                                     focused = focus.isFocused
                                     if (focus.isFocused && state != OmniboxState.Editing) {
                                         state = OmniboxState.Editing
-                                        fieldValue = fieldValue.copy(
-                                            selection = TextRange(0, fieldValue.text.length)
+                                        // Use the text actually shown by the field. Copying a
+                                        // stale fieldValue could set a selection end larger
+                                        // than the new display text and crash on focus.
+                                        fieldValue = TextFieldValue(
+                                            text = displayText,
+                                            selection = TextRange(0, displayText.length)
                                         )
                                     } else if (!focus.isFocused && state == OmniboxState.Editing) {
                                         state = if (submittedText != null) OmniboxState.Loaded else OmniboxState.Idle
@@ -1966,7 +1963,7 @@ private fun AMzQuickMenuSheet(
                         MenuSectionLabel("Appearance")
                     }
                     item(key = "glass") {
-                        SettingSwitchRow("Glass Blur", Icons.Rounded.BlurOn, settings.glassBlur) { v ->
+                        SettingSwitchRow("Liquid Glass", Icons.Rounded.BlurOn, settings.glassBlur) { v ->
                             onUpdateSettings { it[SettingsRepo.GLASS_BLUR] = v }
                         }
                     }
@@ -2325,7 +2322,7 @@ private fun AMzSetupOverlay(
                         }
                         else -> {
                             Text("How it feels", style = MaterialTheme.typography.headlineSmall, color = palette.textPrimary)
-                            SetupSwitchRow("Glass Blur", settings.glassBlur) { v ->
+                            SetupSwitchRow("Liquid Glass", settings.glassBlur) { v ->
                                 onUpdateSettings { it[SettingsRepo.GLASS_BLUR] = v }
                             }
                             SetupSwitchRow("Gyro Tilt", settings.gyroTilt) { v ->
