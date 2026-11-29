@@ -10,9 +10,15 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.amz.browser.search.SearchEngine
 import com.amz.browser.ui.theme.AnimationSpeed
 import com.amz.browser.ui.theme.ThemeMode
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -40,7 +46,8 @@ data class AppSettings(
     val httpsOnly: Boolean = true,
     val searchEngine: SearchEngine = SearchEngine.GOOGLE,
     val textZoom: Int = 100,
-    val cardResultsBeta: Boolean = false
+    val cardResultsBeta: Boolean = false,
+    val shieldDisabledHosts: Set<String> = emptySet()
 )
 
 data class ShieldStats(
@@ -65,12 +72,21 @@ class SettingsRepo(private val context: Context) {
         val SEARCH_ENGINE = stringPreferencesKey("search_engine")
         val TEXT_ZOOM = intPreferencesKey("text_zoom")
         val CARD_BETA = booleanPreferencesKey("card_results_beta")
+        val SHIELD_DISABLED_HOSTS = stringPreferencesKey("shield_disabled_hosts")
         val ADS_BLOCKED = intPreferencesKey("ads_blocked")
         val POPUPS_STOPPED = intPreferencesKey("popups_stopped")
         val REDIRECTS_STOPPED = intPreferencesKey("redirects_stopped")
         val BOOKMARKS_JSON = stringPreferencesKey("bookmarks_json")
         val HISTORY_JSON = stringPreferencesKey("history_json")
         val TABS_JSON = stringPreferencesKey("tabs_json")
+
+        @Volatile
+        private var appInstance: SettingsRepo? = null
+
+        fun get(context: Context): SettingsRepo =
+            appInstance ?: synchronized(this) {
+                appInstance ?: SettingsRepo(context.applicationContext).also { appInstance = it }
+            }
     }
 
     val settings: Flow<AppSettings> = context.amzDataStore.data.map { p ->
@@ -86,9 +102,26 @@ class SettingsRepo(private val context: Context) {
             httpsOnly = p[HTTPS_ONLY] ?: true,
             searchEngine = runCatching { SearchEngine.valueOf(p[SEARCH_ENGINE] ?: "GOOGLE") }.getOrDefault(SearchEngine.GOOGLE),
             textZoom = p[TEXT_ZOOM] ?: 100,
-            cardResultsBeta = p[CARD_BETA] ?: false
+            cardResultsBeta = p[CARD_BETA] ?: false,
+            shieldDisabledHosts = p[SHIELD_DISABLED_HOSTS]
+                .orEmpty()
+                .split(',')
+                .map { it.trim().lowercase() }
+                .filter { it.isNotEmpty() }
+                .toSet()
         )
     }.distinctUntilChanged()
+
+    // WebView clients live in the ViewModel and outlive individual Activity
+    // recreations. Reading this long-lived StateFlow at call time keeps every
+    // client in sync with the latest settings without recreating WebViews.
+    private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    val settingsStateFlow: StateFlow<AppSettings?> = settings.stateIn(
+        scope = repoScope,
+        started = SharingStarted.Eagerly,
+        initialValue = null
+    )
+    val settingsProvider: () -> AppSettings = { settingsStateFlow.value ?: AppSettings() }
 
     val shieldStats: Flow<ShieldStats> = context.amzDataStore.data.map { p ->
         ShieldStats(

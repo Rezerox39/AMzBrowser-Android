@@ -30,6 +30,8 @@ class BlocklistManager private constructor(private val context: Context) {
     private val metaFile = File(context.filesDir, "amz_shield_updated_at.txt")
 
     suspend fun initializeAndRefreshIfNeeded() = withContext(Dispatchers.IO) {
+        // The bundled list and the last good cached download are always loaded
+        // first, so a rejected remote response can never leave Shield empty.
         loadFromLocal()
         val lastUpdated = metaFile.takeIf { it.exists() }?.readText()?.toLongOrNull() ?: 0L
         val elapsedHours = TimeUnit.MILLISECONDS.toHours(System.currentTimeMillis() - lastUpdated)
@@ -61,6 +63,8 @@ class BlocklistManager private constructor(private val context: Context) {
             "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"
         )
         val merged = HashSet<String>(65_536)
+        var acceptedSources = 0
+
         sources.forEach { endpoint ->
             val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 8_000
@@ -68,22 +72,37 @@ class BlocklistManager private constructor(private val context: Context) {
                 requestMethod = "GET"
             }
             try {
+                if (conn.contentLength > MAX_DOWNLOAD_BYTES) return@forEach
                 if (conn.responseCode in 200..299) {
+                    val parsed = HashSet<String>(16_384)
+                    var bytesRead = 0
                     conn.inputStream.bufferedReader().useLines { lines ->
-                        lines.forEach { parseHostLine(it)?.let(merged::add) }
+                        for (line in lines) {
+                            bytesRead += line.toByteArray().size + 1
+                            if (bytesRead > MAX_DOWNLOAD_BYTES) break
+                            parseHostLine(line)?.let { parsed.add(it) }
+                            if (parsed.size >= MAX_HOSTS) break
+                        }
+                    }
+                    if (parsed.size >= MIN_REMOTE_HOSTS) {
+                        merged.addAll(parsed)
+                        acceptedSources++
                     }
                 }
             } finally {
                 conn.disconnect()
             }
         }
-        if (merged.size > 500) {
-            cachedHostsFile.writeText(merged.joinToString("\n"))
-            metaFile.writeText(System.currentTimeMillis().toString())
-            val combined = HashSet(blockedHosts)
-            combined.addAll(merged)
-            blockedHosts = combined
-        }
+
+        // Only replace the persisted cache after at least one complete,
+        // validated source. Otherwise the previous good copy stays in place.
+        if (acceptedSources == 0 || merged.size < MIN_REMOTE_HOSTS) return
+        val trimmed = merged.take(MAX_HOSTS)
+        cachedHostsFile.writeText(trimmed.sorted().joinToString("\n"))
+        metaFile.writeText(System.currentTimeMillis().toString())
+        val combined = HashSet(blockedHosts)
+        combined.addAll(trimmed)
+        blockedHosts = combined
     }
 
     private fun parseHostLine(raw: String): String? {
@@ -95,7 +114,9 @@ class BlocklistManager private constructor(private val context: Context) {
             parts.size == 1 -> parts[0]
             else -> return null
         }
-        if (host == "localhost" || host == "0.0.0.0" || !host.contains('.')) return null
+        if (host.length > 253) return null
+        if (host == "localhost" || host == "0.0.0.0" || !SAFE_HOST.matches(host)) return null
+        if (IPV4.matches(host)) return null
         return host
     }
 
@@ -118,6 +139,15 @@ class BlocklistManager private constructor(private val context: Context) {
     }
 
     companion object {
+        private const val MAX_DOWNLOAD_BYTES = 8 * 1024 * 1024
+        private const val MAX_HOSTS = 100_000
+        private const val MIN_REMOTE_HOSTS = 500
+
+        private val SAFE_HOST = Regex(
+            "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+        )
+        private val IPV4 = Regex("^\\d{1,3}(?:\\.\\d{1,3}){3}$")
+
         @Volatile
         private var instance: BlocklistManager? = null
 

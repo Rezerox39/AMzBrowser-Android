@@ -18,6 +18,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -130,6 +131,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.webkit.WebSettingsCompat
+import androidx.webkit.WebViewFeature
 import com.amz.browser.browser.AMzWebView
 import com.amz.browser.browser.TabManagerViewModel
 import com.amz.browser.browser.WebViewFactory
@@ -175,6 +178,8 @@ private data class FavoritePreset(
     val color: Long,
     val url: String
 )
+
+private val EXTERNAL_SCHEMES = setOf("intent", "market", "tel", "mailto", "sms", "geo")
 
 private val DefaultFavorites = listOf(
     FavoritePreset("Apple", R.drawable.ic_fav_apple, 0xFF1D1D1FL, "https://www.apple.com"),
@@ -235,11 +240,19 @@ fun AMzBrowserRoot(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val repo = remember(context) { SettingsRepo(context) }
+    // One process-wide repo backs both Compose and the WebView clients. The
+    // clients read its StateFlow at call time, so toggles affect open pages.
+    val repo = SettingsRepo.get(context)
 
-    val settingsState by repo.settings.collectAsState(initial = null as AppSettings?)
+    val settingsState by repo.settingsStateFlow.collectAsState()
     val settingsLoaded = settingsState != null
     val settings = settingsState ?: AppSettings()
+    val settingsProvider = repo.settingsProvider
+    val effectiveDarkTheme = when (settings.themeMode) {
+        ThemeMode.AUTO -> isSystemInDarkTheme()
+        ThemeMode.LIGHT -> false
+        ThemeMode.DARK -> true
+    }
     val shieldStats by repo.shieldStats.collectAsState(initial = ShieldStats())
     val bookmarks by repo.bookmarks.collectAsState(initial = emptyList())
     val history by repo.history.collectAsState(initial = emptyList())
@@ -263,6 +276,22 @@ fun AMzBrowserRoot(
     var panelHeightPx by remember { mutableIntStateOf(0) }
     var tabsRestored by remember { mutableStateOf(false) }
 
+    // A search results page can block hundreds of ad/tracker requests. Writing
+    // one DataStore transaction per request caused a recomposition storm that
+    // looked like flicker. Batch the counters and flush periodically instead.
+    val pendingShield = remember { AtomicIntegerArray(3) }
+    fun queueShield(ads: Int = 0, popups: Int = 0, redirects: Int = 0) {
+        pendingShield.addAndGet(0, ads)
+        pendingShield.addAndGet(1, popups)
+        pendingShield.addAndGet(2, redirects)
+    }
+
+    // Local functions must be declared before use. These late-bound refs let
+    // external-scheme fallbacks and omnibox navigation share one path without
+    // introducing forward references.
+    var applyNavigationRef: (String, Boolean) -> Unit = { _, _ -> }
+    var ensureWebViewRef: (String) -> Unit = {}
+
     fun showToast(msg: String) {
         toastMessage = msg
         scope.launch {
@@ -270,6 +299,83 @@ fun AMzBrowserRoot(
             if (toastMessage == msg) toastMessage = null
         }
     }
+
+    fun hostOf(rawUrl: String): String =
+        runCatching { URI(rawUrl).host?.lowercase().orEmpty() }.getOrDefault("")
+
+    fun launchExternal(intent: Intent, fallbackUrl: String?): Boolean {
+        intent.component = null
+        intent.selector = null
+        intent.addCategory(Intent.CATEGORY_BROWSABLE)
+        val launched = runCatching {
+            if (intent.resolveActivity(context.packageManager) != null) {
+                context.startActivity(intent)
+                true
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+        if (launched) return true
+        if (!fallbackUrl.isNullOrBlank()) {
+            applyNavigationRef(fallbackUrl, true)
+        } else {
+            showToast("No app can open this link")
+        }
+        return false
+    }
+
+    /** Returns true when the URL was handled and must never reach WebView. */
+    fun openExternal(rawUrl: String, hasGesture: Boolean): Boolean {
+        val uri = runCatching { Uri.parse(rawUrl) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase().orEmpty()
+        if (scheme !in EXTERNAL_SCHEMES) return false
+        if (!hasGesture) {
+            showToast("External link blocked")
+            return true
+        }
+        when (scheme) {
+            "intent" -> {
+                val intent = runCatching {
+                    Intent.parseUri(rawUrl, Intent.URI_INTENT_SCHEME)
+                }.getOrNull()
+                if (intent == null) {
+                    showToast("Could not open link")
+                    return true
+                }
+                val fallback = intent.getStringExtra("browser_fallback_url")
+                launchExternal(intent, fallback)
+            }
+            "market" -> {
+                val intent = Intent(Intent.ACTION_VIEW, uri)
+                val id = uri.getQueryParameter("id")
+                val fallback = if (id.isNullOrBlank()) {
+                    "https://play.google.com/store"
+                } else {
+                    "https://play.google.com/store/apps/details?id=$id"
+                }
+                launchExternal(intent, fallback)
+            }
+            else -> launchExternal(Intent(Intent.ACTION_VIEW, uri), null)
+        }
+        return true
+    }
+
+    fun applyNavigation(rawInput: String, hasGesture: Boolean) {
+        val trimmed = rawInput.trim()
+        if (trimmed.isBlank()) return
+        if (openExternal(trimmed, hasGesture)) return
+        val current = settingsProvider()
+        val (resolvedUrl, _) = OmniboxResolver.resolve(
+            trimmed,
+            current.searchEngine,
+            current.httpsOnly
+        )
+        if (resolvedUrl.isBlank()) return
+        blockedRedirectUrl = null
+        tabManager.updateTab(activeTab.id) { it.copy(url = resolvedUrl, readerMode = false) }
+        ensureWebViewRef(resolvedUrl)
+    }
+    applyNavigationRef = { url, gesture -> applyNavigation(url, gesture) }
 
     LaunchedEffect(Unit) {
         when (val engine = BrowserServices.downloadEngine) {
@@ -310,15 +416,6 @@ fun AMzBrowserRoot(
         repo.saveTabs(snapshot)
     }
 
-    // A search results page can block hundreds of ad/tracker requests. Writing
-    // one DataStore transaction per request caused a recomposition storm that
-    // looked like flicker. Batch the counters and flush periodically instead.
-    val pendingShield = remember { AtomicIntegerArray(3) }
-    fun queueShield(ads: Int = 0, popups: Int = 0, redirects: Int = 0) {
-        pendingShield.addAndGet(0, ads)
-        pendingShield.addAndGet(1, popups)
-        pendingShield.addAndGet(2, redirects)
-    }
     LaunchedEffect(Unit) {
         while (true) {
             delay(1200)
@@ -331,20 +428,35 @@ fun AMzBrowserRoot(
         }
     }
 
+    // Reinstall the document-start script on every Shield change. The old
+    // ScriptHandler is removed first; no WebView is recreated or reloaded.
+    LaunchedEffect(settings.adShield, settings.shieldDisabledHosts) {
+        tabManager.tabs.value.forEach { tab ->
+            val webView = tab.webView ?: return@forEach
+            val current = settingsProvider()
+            ShieldInjector.attachDocumentStartShield(
+                webView,
+                current.adShield && !current.shieldDisabledHosts.contains(hostOf(tab.url)),
+                current.shieldDisabledHosts
+            )
+        }
+    }
+
     fun ensureActiveWebView(requestedUrl: String = activeTab.url): WebView {
+        val current = settingsProvider()
         val webView = tabManager.ensureWebView(
             tabId = activeTab.id,
             context = context,
-            isDarkTheme = settings.themeMode == ThemeMode.DARK,
-            textZoom = settings.textZoom,
-            isAdShieldEnabled = { settings.adShield },
-            isHttpsOnlyEnabled = { settings.httpsOnly },
+            isDarkTheme = effectiveDarkTheme,
+            textZoom = current.textZoom,
+            settingsProvider = settingsProvider,
             onAdBlocked = { queueShield(ads = 1) },
             onPopupBlocked = { queueShield(popups = 1) },
-            onRedirectBlocked = { target ->
+            onRedirectBlocked = { target, _ ->
                 blockedRedirectUrl = target
                 queueShield(redirects = 1)
             },
+            onExternalScheme = { target, gesture -> openExternal(target, gesture) },
             onPageFinished = { _, url, title, _, isPriv ->
                 if (!isPriv) scope.launch { repo.recordHistory(title, url) }
             },
@@ -357,13 +469,10 @@ fun AMzBrowserRoot(
         }
         return webView
     }
+    ensureWebViewRef = { url -> ensureActiveWebView(url) }
 
     fun navigate(rawInput: String) {
-        val (resolvedUrl, _) = OmniboxResolver.resolve(rawInput, settings.searchEngine, settings.httpsOnly)
-        if (resolvedUrl.isBlank()) return
-        blockedRedirectUrl = null
-        tabManager.updateTab(activeTab.id) { it.copy(url = resolvedUrl) }
-        ensureActiveWebView(resolvedUrl)
+        applyNavigation(rawInput, hasGesture = true)
     }
 
     LaunchedEffect(initialUrl) {
@@ -488,12 +597,22 @@ fun AMzBrowserRoot(
                             val updateView: (WebView) -> Unit = remember(
                                 wv,
                                 palette.background,
-                                settings.textZoom
+                                effectiveDarkTheme
                             ) {
                                 { view ->
                                     view.setBackgroundColor(palette.background.toArgb())
-                                    if (view.settings.textZoom != settings.textZoom) {
-                                        view.settings.textZoom = settings.textZoom
+                                    val zoom = settingsProvider().textZoom
+                                    if (view.settings.textZoom != zoom) {
+                                        view.settings.textZoom = zoom
+                                    }
+                                    if (WebViewFeature.isFeatureSupported(
+                                            WebViewFeature.ALGORITHMIC_DARKENING
+                                        )
+                                    ) {
+                                        WebSettingsCompat.setAlgorithmicDarkeningAllowed(
+                                            view.settings,
+                                            effectiveDarkTheme
+                                        )
                                     }
                                 }
                             }
@@ -596,7 +715,9 @@ fun AMzBrowserRoot(
                             Text("Redirect blocked", color = palette.textPrimary, fontSize = 14.sp)
                             TextButton(onClick = {
                                 blockedRedirectUrl = null
-                                activeTab.webView?.loadUrl(blocked)
+                                // The tap is itself a user gesture; the same
+                                // resolver safely handles external schemes.
+                                navigate(blocked)
                             }) {
                                 Text("Allow", color = palette.accent, fontWeight = FontWeight.SemiBold)
                             }
@@ -681,6 +802,9 @@ fun AMzBrowserRoot(
                         isPrivate = activeTab.isPrivate,
                         isDesktop = activeTab.desktopMode,
                         isReader = activeTab.readerMode,
+                        siteHost = hostOf(activeTab.url),
+                        shieldOffForSite = hostOf(activeTab.url)
+                            .let { it.isNotBlank() && settings.shieldDisabledHosts.contains(it) },
                         hazeState = hazeState,
                         onDismiss = { showMenu = false },
                         onToggleBookmark = {
@@ -698,8 +822,23 @@ fun AMzBrowserRoot(
                             showFind = true
                         },
                         onToggleReader = {
-                            activeTab.webView?.evaluateJavascript(ShieldInjector.READER_MODE_SCRIPT, null)
-                            tabManager.updateTab(activeTab.id) { it.copy(readerMode = !it.readerMode) }
+                            val webView = activeTab.webView
+                            if (webView == null) {
+                                showToast("Open a page first")
+                            } else {
+                                val nextReader = !activeTab.readerMode
+                                webView.evaluateJavascript(ShieldInjector.READER_MODE_SCRIPT) { result ->
+                                    val returned = result?.trim()?.trim('"')
+                                    val expected = if (nextReader) "enabled" else "restored"
+                                    if (returned == expected) {
+                                        tabManager.updateTab(activeTab.id) {
+                                            it.copy(readerMode = nextReader)
+                                        }
+                                    } else {
+                                        showToast("Reader mode unavailable")
+                                    }
+                                }
+                            }
                             showMenu = false
                         },
                         onToggleDesktop = {
@@ -724,6 +863,27 @@ fun AMzBrowserRoot(
                             }
                             tabManager.openNewTab(isPrivate = !activeTab.isPrivate)
                             showMenu = false
+                        },
+                        onToggleShieldForSite = { disabled ->
+                            val host = hostOf(activeTab.url)
+                            if (host.isBlank()) {
+                                showToast("Open a page first")
+                            } else {
+                                scope.launch {
+                                    repo.update { prefs ->
+                                        val current = prefs[SettingsRepo.SHIELD_DISABLED_HOSTS]
+                                            .orEmpty()
+                                            .split(',')
+                                            .map { it.trim().lowercase() }
+                                            .filter { it.isNotEmpty() }
+                                            .toSet()
+                                        val next = if (disabled) current + host else current - host
+                                        prefs[SettingsRepo.SHIELD_DISABLED_HOSTS] =
+                                            next.sorted().joinToString(",")
+                                    }
+                                    showToast(if (disabled) "Shield off for this site" else "Shield on for this site")
+                                }
+                            }
                         },
                         onUpdateSettings = { updater -> scope.launch { repo.update(updater) } },
                         onClearData = {
@@ -1534,6 +1694,8 @@ private fun AMzQuickMenuSheet(
     isPrivate: Boolean,
     isDesktop: Boolean,
     isReader: Boolean,
+    siteHost: String,
+    shieldOffForSite: Boolean,
     hazeState: HazeState?,
     onDismiss: () -> Unit,
     onToggleBookmark: () -> Unit,
@@ -1542,6 +1704,7 @@ private fun AMzQuickMenuSheet(
     onToggleDesktop: () -> Unit,
     onOpenLibrary: (Int) -> Unit,
     onTogglePrivate: () -> Unit,
+    onToggleShieldForSite: (Boolean) -> Unit,
     onUpdateSettings: ((androidx.datastore.preferences.core.MutablePreferences) -> Unit) -> Unit,
     onClearData: () -> Unit
 ) {
@@ -1621,6 +1784,15 @@ private fun AMzQuickMenuSheet(
                     item(key = "adshield") {
                         SettingSwitchRow("Ad Shield", Icons.Rounded.Shield, settings.adShield) { v ->
                             onUpdateSettings { it[SettingsRepo.AD_SHIELD] = v }
+                        }
+                    }
+                    if (siteHost.isNotBlank()) {
+                        item(key = "shield_site") {
+                            SettingSwitchRow(
+                                "Shield off for this site",
+                                Icons.Rounded.VisibilityOff,
+                                shieldOffForSite
+                            ) { v -> onToggleShieldForSite(v) }
                         }
                     }
                     item(key = "https") {

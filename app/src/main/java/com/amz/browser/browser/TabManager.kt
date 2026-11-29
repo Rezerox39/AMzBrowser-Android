@@ -11,11 +11,14 @@ import androidx.lifecycle.ViewModel
 import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import com.amz.browser.data.AppSettings
 import com.amz.browser.data.PersistedTab
 import com.amz.browser.shield.BlocklistManager
+import com.amz.browser.shield.ShieldInjector
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.net.URI
 import java.util.UUID
 
 data class BrowserTab(
@@ -36,6 +39,9 @@ class TabManagerViewModel : ViewModel() {
 
     companion object {
         private const val PRIVATE_PROFILE_NAME = "amz-private"
+
+        private fun hostOf(value: String?): String? =
+            value?.let { runCatching { URI(it).host?.lowercase() }.getOrNull() }
     }
 
     private val _tabs = MutableStateFlow(listOf(BrowserTab()))
@@ -69,16 +75,22 @@ class TabManagerViewModel : ViewModel() {
         }
     }
 
+    private fun shieldEnabled(settings: AppSettings, pageUrl: String?): Boolean {
+        if (!settings.adShield) return false
+        val host = hostOf(pageUrl) ?: return true
+        return !settings.shieldDisabledHosts.contains(host)
+    }
+
     fun ensureWebView(
         tabId: String,
         context: Context,
         isDarkTheme: Boolean,
         textZoom: Int,
-        isAdShieldEnabled: () -> Boolean,
-        isHttpsOnlyEnabled: () -> Boolean,
+        settingsProvider: () -> AppSettings,
         onAdBlocked: () -> Unit,
         onPopupBlocked: () -> Unit,
-        onRedirectBlocked: (String) -> Unit,
+        onRedirectBlocked: (String, Boolean) -> Unit,
+        onExternalScheme: (String, Boolean) -> Boolean,
         onPageFinished: (tabId: String, url: String, title: String, blockedCount: Int, isPrivate: Boolean) -> Unit,
         onRequestFileChooser: (ValueCallback<Array<Uri>>, Array<String>) -> Unit
     ): WebView {
@@ -94,17 +106,36 @@ class TabManagerViewModel : ViewModel() {
 
         val client = AMzWebViewClient(
             blocklist = blocklist,
-            isAdShieldEnabled = isAdShieldEnabled,
-            isHttpsOnlyEnabled = isHttpsOnlyEnabled,
+            settingsProvider = settingsProvider,
             onAdBlocked = onAdBlocked,
             onRedirectBlocked = onRedirectBlocked,
+            onExternalScheme = onExternalScheme,
             onPageStartedCallback = { url ->
                 lastProgress = 15
-                updateTab(tabId) { it.copy(url = url, progress = 15) }
+                updateTab(tabId) {
+                    it.copy(
+                        url = url,
+                        progress = 15,
+                        // Reader DOM is replaced by the script; a new document
+                        // always starts in normal mode.
+                        readerMode = false
+                    )
+                }
             },
-            onVisitedHistoryCallback = { url ->
+            onVisitedHistoryCallback = { url, canGoBack, canGoForward ->
                 updateTab(tabId) { current ->
-                    if (current.url == url) current else current.copy(url = url)
+                    if (current.url == url && current.canGoBack == canGoBack &&
+                        current.canGoForward == canGoForward
+                    ) {
+                        current
+                    } else {
+                        current.copy(
+                            url = url,
+                            canGoBack = canGoBack,
+                            canGoForward = canGoForward,
+                            readerMode = false
+                        )
+                    }
                 }
             },
             onPageFinishedCallback = { url, title, blocked ->
@@ -124,7 +155,7 @@ class TabManagerViewModel : ViewModel() {
         )
 
         val chrome = AMzChromeClient(
-            isAdShieldEnabled = isAdShieldEnabled,
+            isAdShieldEnabled = { shieldEnabled(settingsProvider(), it?.url) },
             onProgressChangedCallback = { progress ->
                 val significant = progress == 100 || progress < lastProgress ||
                     progress - lastProgress >= 5
@@ -142,11 +173,11 @@ class TabManagerViewModel : ViewModel() {
                     context = context,
                     isDarkTheme = isDarkTheme,
                     textZoom = textZoom,
-                    isAdShieldEnabled = isAdShieldEnabled,
-                    isHttpsOnlyEnabled = isHttpsOnlyEnabled,
+                    settingsProvider = settingsProvider,
                     onAdBlocked = onAdBlocked,
                     onPopupBlocked = onPopupBlocked,
                     onRedirectBlocked = onRedirectBlocked,
+                    onExternalScheme = onExternalScheme,
                     onPageFinished = onPageFinished,
                     onRequestFileChooser = onRequestFileChooser
                 )
@@ -158,12 +189,14 @@ class TabManagerViewModel : ViewModel() {
             onRequestFileChooser = onRequestFileChooser
         )
 
+        val settings = settingsProvider()
         val created = WebViewFactory.create(
             context = context,
             isDarkTheme = isDarkTheme,
             textZoomPercent = textZoom,
             desktopMode = tab?.desktopMode == true,
-            adShieldEnabled = isAdShieldEnabled(),
+            adShieldEnabled = shieldEnabled(settings, tab?.url),
+            shieldDisabledHosts = settings.shieldDisabledHosts,
             webViewClient = client,
             chromeClient = chrome
         )
@@ -270,6 +303,7 @@ class TabManagerViewModel : ViewModel() {
     }
 
     private fun destroyWebView(webView: WebView) {
+        ShieldInjector.detachDocumentStartShield(webView)
         runCatching {
             (webView.parent as? ViewGroup)?.removeView(webView)
             webView.destroy()

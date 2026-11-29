@@ -10,7 +10,7 @@ import android.webkit.WebChromeClient
 import android.webkit.WebView
 
 class AMzChromeClient(
-    private val isAdShieldEnabled: () -> Boolean,
+    private val isAdShieldEnabled: (WebView?) -> Boolean,
     private val onProgressChangedCallback: (Int) -> Unit,
     private val onPopupBlocked: () -> Unit,
     private val onOpenNewTabRequest: (Message) -> Unit,
@@ -29,7 +29,7 @@ class AMzChromeClient(
         isUserGesture: Boolean,
         resultMsg: Message?
     ): Boolean {
-        if (isAdShieldEnabled() && !isUserGesture) {
+        if (isAdShieldEnabled(view) && !isUserGesture) {
             onPopupBlocked()
             return false
         }

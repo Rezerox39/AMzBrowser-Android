@@ -21,6 +21,7 @@ object WebViewFactory {
         textZoomPercent: Int,
         desktopMode: Boolean,
         adShieldEnabled: Boolean,
+        shieldDisabledHosts: Set<String>,
         webViewClient: AMzWebViewClient,
         chromeClient: AMzChromeClient
     ): WebView {
@@ -49,9 +50,7 @@ object WebViewFactory {
                 WebSettingsCompat.setAlgorithmicDarkeningAllowed(settings, isDarkTheme)
             }
 
-            if (adShieldEnabled) {
-                ShieldInjector.attachDocumentStartShield(this)
-            }
+            ShieldInjector.attachDocumentStartShield(this, adShieldEnabled, shieldDisabledHosts)
 
             this.webViewClient = webViewClient
             this.webChromeClient = chromeClient
