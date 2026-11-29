@@ -19,13 +19,19 @@ class MainActivity : ComponentActivity() {
 
     private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
 
-    private val filePickerLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenMultipleDocuments()
-    ) { uris ->
+    private fun deliverFileResult(uris: Array<Uri>?) {
         // WebChromeClient expects null when the chooser is cancelled.
-        pendingFileCallback?.onReceiveValue(uris.takeIf { it.isNotEmpty() }?.toTypedArray())
+        pendingFileCallback?.onReceiveValue(uris?.takeIf { it.isNotEmpty() })
         pendingFileCallback = null
     }
+
+    private val singleFilePicker = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri -> deliverFileResult(uri?.let { arrayOf(it) }) }
+
+    private val multiFilePicker = registerForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris -> deliverFileResult(uris.toTypedArray()) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         CrashReporter.install(applicationContext)
@@ -47,10 +53,15 @@ class MainActivity : ComponentActivity() {
         setContent {
             AMzBrowserRoot(
                 initialUrl = initialUrl,
-                onRequestFileChooser = { callback, mimeTypes ->
+                onRequestFileChooser = { callback, mimeTypes, allowMultiple ->
                     pendingFileCallback?.onReceiveValue(null)
                     pendingFileCallback = callback
-                    filePickerLauncher.launch(mimeTypes.ifEmpty { arrayOf("*/*") })
+                    val types = mimeTypes.ifEmpty { arrayOf("*/*") }
+                    if (allowMultiple) {
+                        multiFilePicker.launch(types)
+                    } else {
+                        singleFilePicker.launch(types)
+                    }
                 }
             )
         }

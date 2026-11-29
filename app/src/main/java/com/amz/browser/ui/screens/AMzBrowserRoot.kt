@@ -3,8 +3,10 @@ package com.amz.browser.ui.screens
 import com.amz.browser.R
 import android.content.Intent
 import android.net.Uri
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
 import android.webkit.WebView
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
@@ -209,7 +211,7 @@ private fun siteIconFor(host: String): Int? = when {
 @Composable
 fun AMzBrowserRoot(
     initialUrl: String?,
-    onRequestFileChooser: (ValueCallback<Array<Uri>>, Array<String>) -> Unit,
+    onRequestFileChooser: (ValueCallback<Array<Uri>>, Array<String>, Boolean) -> Unit,
     tabManager: TabManagerViewModel = viewModel()
 ) {
     val context = LocalContext.current
@@ -243,6 +245,9 @@ fun AMzBrowserRoot(
     var libraryTab by remember { mutableIntStateOf(0) } // 0=Bookmarks, 1=History, 2=Downloads
     var showFind by remember { mutableStateOf(false) }
     var findQuery by remember { mutableStateOf("") }
+    var customFullscreen by remember {
+        mutableStateOf<Pair<View, WebChromeClient.CustomViewCallback>?>(null)
+    }
 
     var toastMessage by remember { mutableStateOf<String?>(null) }
     var blockedRedirectUrl by remember { mutableStateOf<String?>(null) }
@@ -421,6 +426,20 @@ fun AMzBrowserRoot(
         }
     }
 
+    fun showCustomFullscreen(view: View, callback: WebChromeClient.CustomViewCallback) {
+        customFullscreen?.second?.let { runCatching { it.onCustomViewHidden() } }
+        (view.parent as? ViewGroup)?.removeView(view)
+        customFullscreen = view to callback
+    }
+
+    fun hideCustomFullscreen() {
+        val (view, callback) = customFullscreen ?: return
+        customFullscreen = null
+        (view.parent as? ViewGroup)?.removeView(view)
+        // Notify WebView once; the null guard makes repeated calls harmless.
+        runCatching { callback.onCustomViewHidden() }
+    }
+
     fun ensureActiveWebView(requestedUrl: String = activeTab.url): WebView {
         val current = settingsProvider()
         val webView = tabManager.ensureWebView(
@@ -439,7 +458,9 @@ fun AMzBrowserRoot(
             onPageFinished = { _, url, title, _, isPriv ->
                 if (!isPriv) scope.launch { repo.recordHistory(title, url) }
             },
-            onRequestFileChooser = onRequestFileChooser
+            onRequestFileChooser = onRequestFileChooser,
+            onShowCustomFullscreen = { view, callback -> showCustomFullscreen(view, callback) },
+            onHideCustomFullscreen = { hideCustomFullscreen() }
         )
         if (webView is AMzWebView) webView.setActivityContext(context)
         // Idempotent: a recomposition or a re-attach must never reload the page.
@@ -466,11 +487,12 @@ fun AMzBrowserRoot(
         if (!initialUrl.isNullOrBlank()) navigate(initialUrl)
     }
 
-    val hasOverlay = showMenu || showLibrary || showTabs || showFind
+    val hasOverlay = showMenu || showLibrary || showTabs || showFind || customFullscreen != null
     val webViewCanGoBack = activeTab.webView?.canGoBack() == true
     BackHandler(enabled = !settings.setupDone || hasOverlay || !panelExpanded || webViewCanGoBack) {
         when {
             !settings.setupDone -> Unit // Setup is modal; swallow Back instead of exiting.
+            customFullscreen != null -> hideCustomFullscreen()
             showLibrary -> showLibrary = false
             showMenu -> showMenu = false
             showTabs -> showTabs = false
@@ -734,6 +756,7 @@ fun AMzBrowserRoot(
                     canGoForward = activeTab.canGoForward,
                     tabCount = tabs.size,
                     searchEngine = settings.searchEngine,
+                    suggestionsEnabled = settings.searchSuggestions,
                     hazeState = hazeState,
                     onSubmit = { navigate(it) },
                     onBack = { activeTab.webView?.goBack() },
@@ -894,7 +917,13 @@ fun AMzBrowserRoot(
                         },
                         onUpdateSettings = { updater -> scope.launch { repo.update(updater) } },
                         onClearData = {
-                            scope.launch { repo.clearHistory() }
+                            scope.launch {
+                                repo.clearBrowsingData()
+                                tabManager.tabs.value.mapNotNull { it.webView }.forEach { webView ->
+                                    webView.clearCache(true)
+                                    webView.clearFormData()
+                                }
+                            }
                             showToast("Browsing data cleared")
                         }
                     )
@@ -945,6 +974,45 @@ fun AMzBrowserRoot(
                             .padding(12.dp)
                     ) {
                         TiltDebugOverlay(LocalTiltController.current)
+                    }
+                }
+
+                // Fullscreen video (WebChromeClient custom view). The native
+                // view is hosted once and removed from any previous parent so
+                // rotation or tab switches cannot leave a stale attachment.
+                if (customFullscreen != null) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Black)
+                    ) {
+                        key(customFullscreen?.first) {
+                            AndroidView(
+                                factory = { _ ->
+                                    val view = customFullscreen!!.first
+                                    (view.parent as? ViewGroup)?.removeView(view)
+                                    view
+                                },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .statusBarsPadding()
+                                .padding(12.dp)
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.55f))
+                                .jellyClickable { hideCustomFullscreen() },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            androidx.compose.material3.Icon(
+                                Icons.Rounded.Close,
+                                contentDescription = "Exit fullscreen",
+                                tint = Color.White
+                            )
+                        }
                     }
                 }
 
@@ -1179,6 +1247,7 @@ private fun AMzFloatingNavPanel(
     canGoForward: Boolean,
     tabCount: Int,
     searchEngine: SearchEngine,
+    suggestionsEnabled: Boolean,
     hazeState: HazeState?,
     onSubmit: (String) -> Unit,
     onBack: () -> Unit,
@@ -1243,15 +1312,16 @@ private fun AMzFloatingNavPanel(
         onSubmit(input)
     }
 
-    LaunchedEffect(fieldValue.text, state, focused, searchEngine) {
+    LaunchedEffect(fieldValue.text, state, focused, searchEngine, suggestionsEnabled) {
         val requested = fieldValue.text
-        // The card is bound to focus, never to text alone.
-        if (state != OmniboxState.Editing || !focused || requested.length < 2) {
+        // The card is bound to focus and to the user's privacy setting, never
+        // to text alone.
+        if (!suggestionsEnabled || state != OmniboxState.Editing || !focused || requested.length < 2) {
             suggestions = emptyList()
             return@LaunchedEffect
         }
         delay(220)
-        if (state != OmniboxState.Editing || !focused || fieldValue.text != requested) return@LaunchedEffect
+        if (!suggestionsEnabled || state != OmniboxState.Editing || !focused || fieldValue.text != requested) return@LaunchedEffect
         val result = SuggestionsClient.fetch(requested, searchEngine)
         if (state == OmniboxState.Editing && focused && fieldValue.text == requested) {
             suggestions = result
@@ -1815,6 +1885,18 @@ private fun AMzQuickMenuSheet(
                     }
                     item(key = "private") {
                         SettingSwitchRow("Private Mode", Icons.Rounded.VisibilityOff, isPrivate) { onTogglePrivate() }
+                    }
+                    item(key = "privacy_label") {
+                        MenuSectionLabel("Privacy")
+                    }
+                    item(key = "suggestions") {
+                        SettingSwitchRow(
+                            "Search Suggestions",
+                            Icons.Rounded.Search,
+                            settings.searchSuggestions
+                        ) { enabled ->
+                            onUpdateSettings { it[SettingsRepo.SEARCH_SUGGESTIONS] = enabled }
+                        }
                     }
                     item(key = "appearance") {
                         MenuSectionLabel("Appearance")

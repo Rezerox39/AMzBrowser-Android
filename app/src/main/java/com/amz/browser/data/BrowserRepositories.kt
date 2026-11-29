@@ -47,6 +47,7 @@ data class AppSettings(
     val searchEngine: SearchEngine = SearchEngine.GOOGLE,
     val textZoom: Int = 100,
     val cardResultsBeta: Boolean = false,
+    val searchSuggestions: Boolean = true,
     val shieldDisabledHosts: Set<String> = emptySet()
 )
 
@@ -72,6 +73,7 @@ class SettingsRepo(private val context: Context) {
         val SEARCH_ENGINE = stringPreferencesKey("search_engine")
         val TEXT_ZOOM = intPreferencesKey("text_zoom")
         val CARD_BETA = booleanPreferencesKey("card_results_beta")
+        val SEARCH_SUGGESTIONS = booleanPreferencesKey("search_suggestions")
         val SHIELD_DISABLED_HOSTS = stringPreferencesKey("shield_disabled_hosts")
         val ADS_BLOCKED = intPreferencesKey("ads_blocked")
         val POPUPS_STOPPED = intPreferencesKey("popups_stopped")
@@ -103,6 +105,7 @@ class SettingsRepo(private val context: Context) {
             searchEngine = runCatching { SearchEngine.valueOf(p[SEARCH_ENGINE] ?: "GOOGLE") }.getOrDefault(SearchEngine.GOOGLE),
             textZoom = p[TEXT_ZOOM] ?: 100,
             cardResultsBeta = p[CARD_BETA] ?: false,
+            searchSuggestions = p[SEARCH_SUGGESTIONS] ?: true,
             shieldDisabledHosts = p[SHIELD_DISABLED_HOSTS]
                 .orEmpty()
                 .split(',')
@@ -186,6 +189,17 @@ class SettingsRepo(private val context: Context) {
 
     suspend fun clearHistory() {
         context.amzDataStore.edit { it[HISTORY_JSON] = "[]" }
+    }
+
+    /** Clears history, bookmarks and Shield counters without resetting settings or tabs. */
+    suspend fun clearBrowsingData() {
+        context.amzDataStore.edit { prefs ->
+            prefs[HISTORY_JSON] = "[]"
+            prefs[BOOKMARKS_JSON] = "[]"
+            prefs[ADS_BLOCKED] = 0
+            prefs[POPUPS_STOPPED] = 0
+            prefs[REDIRECTS_STOPPED] = 0
+        }
     }
 
     suspend fun saveTabs(tabs: List<PersistedTab>) {

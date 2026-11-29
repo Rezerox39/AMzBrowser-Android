@@ -16,7 +16,7 @@ class AMzChromeClient(
     private val onOpenNewTabRequest: (Message) -> Unit,
     private val onShowCustomFullscreen: (View, CustomViewCallback) -> Unit,
     private val onHideCustomFullscreen: () -> Unit,
-    private val onRequestFileChooser: (ValueCallback<Array<Uri>>, Array<String>) -> Unit
+    private val onRequestFileChooser: (ValueCallback<Array<Uri>>, Array<String>, Boolean) -> Unit
 ) : WebChromeClient() {
 
     override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -56,7 +56,8 @@ class AMzChromeClient(
         fileChooserParams: FileChooserParams?
     ): Boolean {
         if (filePathCallback == null) return false
-        onRequestFileChooser(filePathCallback, fileChooserParams?.acceptTypes ?: emptyArray())
+        val allowMultiple = fileChooserParams?.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE
+        onRequestFileChooser(filePathCallback, fileChooserParams?.acceptTypes ?: emptyArray(), allowMultiple)
         return true
     }
 

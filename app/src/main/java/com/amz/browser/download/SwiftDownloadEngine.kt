@@ -77,6 +77,10 @@ class SwiftDownloadEngine(
         contentDisposition: String?,
         mimeType: String?
     ) {
+        if (snapshots.value.values.any { it.url == url && it.status.isActive }) {
+            onToast("Download already in progress")
+            return
+        }
         val id = UUID.randomUUID().toString()
         val name = FileNames.fromContentDisposition(contentDisposition)
             ?: FileNames.fromUrl(url)
@@ -126,6 +130,7 @@ class SwiftDownloadEngine(
         scope.launch {
             handles[id]?.cancel()
             handles.remove(id)
+            notified.remove(id)
         }
     }
 
@@ -133,7 +138,10 @@ class SwiftDownloadEngine(
         val completed = snapshots.value.filter { it.value.status.isTerminal }.keys
         if (completed.isEmpty()) return
         snapshots.value = snapshots.value - completed
-        completed.forEach(handles::remove)
+        completed.forEach {
+            handles.remove(it)
+            notified.remove(it)
+        }
         _downloads.value = snapshots.value.values.map { it.toItem() }
     }
 

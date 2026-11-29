@@ -4,8 +4,10 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.net.Uri
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
 import android.webkit.WebView
 import androidx.lifecycle.ViewModel
 import androidx.webkit.ProfileStore
@@ -92,7 +94,9 @@ class TabManagerViewModel : ViewModel() {
         onRedirectBlocked: (String, Boolean) -> Unit,
         onExternalScheme: (String, Boolean) -> Boolean,
         onPageFinished: (tabId: String, url: String, title: String, blockedCount: Int, isPrivate: Boolean) -> Unit,
-        onRequestFileChooser: (ValueCallback<Array<Uri>>, Array<String>) -> Unit
+        onRequestFileChooser: (ValueCallback<Array<Uri>>, Array<String>, Boolean) -> Unit,
+        onShowCustomFullscreen: (View, WebChromeClient.CustomViewCallback) -> Unit,
+        onHideCustomFullscreen: () -> Unit
     ): WebView {
         val existing = _tabs.value.find { it.id == tabId }?.webView
         if (existing != null) return existing
@@ -179,13 +183,15 @@ class TabManagerViewModel : ViewModel() {
                     onRedirectBlocked = onRedirectBlocked,
                     onExternalScheme = onExternalScheme,
                     onPageFinished = onPageFinished,
-                    onRequestFileChooser = onRequestFileChooser
+                    onRequestFileChooser = onRequestFileChooser,
+                    onShowCustomFullscreen = onShowCustomFullscreen,
+                    onHideCustomFullscreen = onHideCustomFullscreen
                 )
                 transport?.webView = newWv
                 msg.sendToTarget()
             },
-            onShowCustomFullscreen = { _, _ -> },
-            onHideCustomFullscreen = {},
+            onShowCustomFullscreen = onShowCustomFullscreen,
+            onHideCustomFullscreen = onHideCustomFullscreen,
             onRequestFileChooser = onRequestFileChooser
         )
 
