@@ -88,6 +88,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -129,6 +130,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.amz.browser.browser.AMzWebView
 import com.amz.browser.browser.TabManagerViewModel
 import com.amz.browser.browser.WebViewFactory
 import com.amz.browser.data.AppSettings
@@ -235,11 +237,13 @@ fun AMzBrowserRoot(
     val scope = rememberCoroutineScope()
     val repo = remember(context) { SettingsRepo(context) }
 
-    val settings by repo.settings.collectAsState(initial = AppSettings())
+    val settingsState by repo.settings.collectAsState(initial = null as AppSettings?)
+    val settingsLoaded = settingsState != null
+    val settings = settingsState ?: AppSettings()
     val shieldStats by repo.shieldStats.collectAsState(initial = ShieldStats())
     val bookmarks by repo.bookmarks.collectAsState(initial = emptyList())
     val history by repo.history.collectAsState(initial = emptyList())
-    val persistedTabs by repo.persistedTabs.collectAsState(initial = emptyList())
+    val persistedTabs by repo.persistedTabs.collectAsState(initial = null as List<PersistedTab>?)
 
     val tabs by tabManager.tabs.collectAsState()
     val activeTabId by tabManager.activeTabId.collectAsState()
@@ -257,6 +261,7 @@ fun AMzBrowserRoot(
     var showTiltDebug by remember { mutableStateOf(false) }
     var panelExpanded by remember { mutableStateOf(true) }
     var panelHeightPx by remember { mutableIntStateOf(0) }
+    var tabsRestored by remember { mutableStateOf(false) }
 
     fun showToast(msg: String) {
         toastMessage = msg
@@ -276,13 +281,28 @@ fun AMzBrowserRoot(
     var lastPersistedTabs by remember { mutableStateOf<List<PersistedTab>?>(null) }
 
     LaunchedEffect(persistedTabs) {
-        tabManager.restoreTabsIfFresh(persistedTabs)
+        val saved = persistedTabs ?: return@LaunchedEffect
+        if (lastPersistedTabs == null) lastPersistedTabs = saved
+        tabManager.restoreTabsIfFresh(saved)
+        tabsRestored = true
+    }
+
+    // Keep ViewModel-owned WebViews bound to the current Activity context.
+    // The wrapper falls back to applicationContext while detached, so a
+    // configuration change never leaks the destroyed Activity.
+    LaunchedEffect(context) {
+        tabManager.updateWebViewContext(context)
+    }
+    DisposableEffect(context) {
+        onDispose { tabManager.updateWebViewContext(context.applicationContext) }
     }
 
     // Tab state changes on every progress tick and page event. Debounce the
     // write and skip identical snapshots so DataStore does not re-emit (and
     // recompose the entire tree) dozens of times during a single load.
-    LaunchedEffect(tabs) {
+    // Never persist until settings and the saved-session restore are both done.
+    LaunchedEffect(tabs, settingsLoaded, tabsRestored) {
+        if (!settingsLoaded || !tabsRestored) return@LaunchedEffect
         delay(650)
         val snapshot = tabManager.toPersistedTabs()
         if (snapshot == lastPersistedTabs) return@LaunchedEffect
@@ -330,6 +350,7 @@ fun AMzBrowserRoot(
             },
             onRequestFileChooser = onRequestFileChooser
         )
+        if (webView is AMzWebView) webView.setActivityContext(context)
         // Idempotent: a recomposition or a re-attach must never reload the page.
         if (requestedUrl.isNotBlank() && webView.url != requestedUrl) {
             webView.loadUrl(requestedUrl)
@@ -349,17 +370,21 @@ fun AMzBrowserRoot(
         if (!initialUrl.isNullOrBlank()) navigate(initialUrl)
     }
 
-    BackHandler(enabled = showMenu || showLibrary || showTabs || showFind || (activeTab.webView?.canGoBack() == true)) {
+    val hasOverlay = showMenu || showLibrary || showTabs || showFind
+    val webViewCanGoBack = activeTab.webView?.canGoBack() == true
+    BackHandler(enabled = !settings.setupDone || hasOverlay || !panelExpanded || webViewCanGoBack) {
         when {
-            showMenu -> showMenu = false
+            !settings.setupDone -> Unit // Setup is modal; swallow Back instead of exiting.
             showLibrary -> showLibrary = false
+            showMenu -> showMenu = false
             showTabs -> showTabs = false
             showFind -> {
                 showFind = false
                 findQuery = ""
                 activeTab.webView?.clearMatches()
             }
-            activeTab.webView?.canGoBack() == true -> activeTab.webView.goBack()
+            !panelExpanded -> panelExpanded = true
+            webViewCanGoBack -> activeTab.webView?.goBack()
         }
     }
 
@@ -439,19 +464,23 @@ fun AMzBrowserRoot(
                             // ensureWebView writes to the tab StateFlow, so it must
                             // never be called from a remember initializer during
                             // composition (that schedules another recomposition).
-                            LaunchedEffect(activeTab.id) {
-                                ensureActiveWebView()
+                            // Re-runs after renderer death resets webView to null.
+                            LaunchedEffect(activeTab.id, activeTab.webView) {
+                                if (activeTab.webView == null && activeTab.url.isNotBlank()) {
+                                    ensureActiveWebView()
+                                }
                             }
                             Box(Modifier.fillMaxSize())
                         } else {
                             // Stable lambdas keep AndroidView from detaching/recreating
                             // the WebView on unrelated recompositions.
                             val factory: (android.content.Context) -> WebView = remember(wv, activeTab.id) {
-                                { _ ->
+                                { hostContext ->
                                     wv.also { view ->
                                         // A tab switch can reuse this instance; detach
                                         // it from the old Compose container first.
                                         (view.parent as? ViewGroup)?.removeView(view)
+                                        if (view is AMzWebView) view.setActivityContext(hostContext)
                                         view.setBackgroundColor(palette.background.toArgb())
                                     }
                                 }
@@ -472,6 +501,7 @@ fun AMzBrowserRoot(
                                 AndroidView(
                                     factory = factory,
                                     update = updateView,
+                                    onRelease = { released -> tabManager.releaseWebView(released) },
                                     modifier = Modifier.fillMaxSize()
                                 )
                             }
@@ -625,6 +655,12 @@ fun AMzBrowserRoot(
                             showTabs = false
                         },
                         onCloseTab = { id ->
+                            val target = tabs.firstOrNull { it.id == id }
+                            if (target?.isPrivate == true && tabs.count { it.isPrivate } == 1 &&
+                                tabManager.privateModeLimited()
+                            ) {
+                                showToast("Limited private mode on this device")
+                            }
                             if (id == activeTab.id) tabManager.captureThumbnail(id)
                             tabManager.closeTab(id)
                         },
@@ -683,6 +719,9 @@ fun AMzBrowserRoot(
                             showLibrary = true
                         },
                         onTogglePrivate = {
+                            if (tabManager.privateModeLimited()) {
+                                showToast("Limited private mode on this device")
+                            }
                             tabManager.openNewTab(isPrivate = !activeTab.isPrivate)
                             showMenu = false
                         },
@@ -716,8 +755,8 @@ fun AMzBrowserRoot(
                     )
                 }
 
-                // First-Launch Setup Overlay
-                if (!settings.setupDone) {
+                // First-Launch Setup Overlay (only after both DataStore reads settle)
+                if (settingsLoaded && tabsRestored && !settings.setupDone) {
                     AMzSetupOverlay(
                         settings = settings,
                         hazeState = hazeState,
@@ -1830,14 +1869,17 @@ private fun AMzSetupOverlay(
                 modifier = Modifier
                     .padding(horizontal = 24.dp)
                     .fillMaxWidth()
-                    .height(420.dp)
+                    .heightIn(min = 420.dp)
+                    .imePadding()
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(24.dp),
-                    verticalArrangement = Arrangement.SpaceBetween
-                ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .verticalScroll(rememberScrollState())
+                            .padding(24.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp)
+                    ) {
                     when (step) {
                         0 -> {
                             Text(
@@ -1935,8 +1977,13 @@ private fun AMzSetupOverlay(
                             }
                         }
                     }
-
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 24.dp, end = 24.dp, bottom = 24.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         Button(
                             onClick = {
                                 if (step == 0) onUpdateSettings { it[SettingsRepo.USER_NAME] = name.trim() }

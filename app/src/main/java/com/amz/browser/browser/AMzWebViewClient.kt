@@ -1,6 +1,7 @@
 package com.amz.browser.browser
 
 import android.graphics.Bitmap
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -17,7 +18,8 @@ class AMzWebViewClient(
     private val onRedirectBlocked: (String) -> Unit,
     private val onPageStartedCallback: (String) -> Unit,
     private val onPageFinishedCallback: (String, String, Int) -> Unit,
-    private val onVisitedHistoryCallback: (String) -> Unit = {}
+    private val onVisitedHistoryCallback: (String) -> Unit = {},
+    private val onRendererGone: (WebView) -> Unit = {}
 ) : WebViewClient() {
 
     private var currentMainHost: String? = null
@@ -65,6 +67,12 @@ class AMzWebViewClient(
         }
 
         return false
+    }
+
+    override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+        if (view == null) return false
+        onRendererGone(view)
+        return true
     }
 
     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {

@@ -24,7 +24,7 @@ object WebViewFactory {
         webViewClient: AMzWebViewClient,
         chromeClient: AMzChromeClient
     ): WebView {
-        return WebView(context).apply {
+        return AMzWebView(context).apply {
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true

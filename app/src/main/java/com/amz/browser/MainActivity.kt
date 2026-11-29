@@ -22,7 +22,8 @@ class MainActivity : ComponentActivity() {
     private val filePickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
-        pendingFileCallback?.onReceiveValue(uris.toTypedArray())
+        // WebChromeClient expects null when the chooser is cancelled.
+        pendingFileCallback?.onReceiveValue(uris.takeIf { it.isNotEmpty() }?.toTypedArray())
         pendingFileCallback = null
     }
 
@@ -53,5 +54,11 @@ class MainActivity : ComponentActivity() {
                 }
             )
         }
+    }
+
+    override fun onDestroy() {
+        pendingFileCallback?.onReceiveValue(null)
+        pendingFileCallback = null
+        super.onDestroy()
     }
 }

@@ -4,11 +4,13 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.net.Uri
-import android.webkit.CookieManager
+import android.view.ViewGroup
 import android.webkit.ValueCallback
-import android.webkit.WebStorage
 import android.webkit.WebView
 import androidx.lifecycle.ViewModel
+import androidx.webkit.ProfileStore
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import com.amz.browser.data.PersistedTab
 import com.amz.browser.shield.BlocklistManager
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -32,6 +34,10 @@ data class BrowserTab(
 
 class TabManagerViewModel : ViewModel() {
 
+    companion object {
+        private const val PRIVATE_PROFILE_NAME = "amz-private"
+    }
+
     private val _tabs = MutableStateFlow(listOf(BrowserTab()))
     val tabs: StateFlow<List<BrowserTab>> = _tabs.asStateFlow()
 
@@ -42,6 +48,16 @@ class TabManagerViewModel : ViewModel() {
     // restored tabs triggers saveTabs -> DataStore re-emission -> restore again,
     // which produces an unbounded full-page recomposition loop.
     private var restoredOnce = false
+
+    private val multiProfileSupported = runCatching {
+        WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
+    }.getOrDefault(false)
+
+    // Attached WebViews are destroyed only after AndroidView releases them.
+    private val viewsAwaitingRelease = mutableSetOf<WebView>()
+    private var privateProfileClearPending = false
+
+    fun privateModeLimited(): Boolean = !multiProfileSupported
 
     fun restoreTabsIfFresh(saved: List<PersistedTab>) {
         if (restoredOnce || saved.isEmpty()) return
@@ -103,7 +119,8 @@ class TabManagerViewModel : ViewModel() {
                     )
                 }
                 onPageFinished(tabId, url, title, blocked, tab?.isPrivate == true)
-            }
+            },
+            onRendererGone = { deadView -> handleRendererGone(deadView) }
         )
 
         val chrome = AMzChromeClient(
@@ -151,10 +168,26 @@ class TabManagerViewModel : ViewModel() {
             chromeClient = chrome
         )
 
+        if (tab?.isPrivate == true && multiProfileSupported) {
+            runCatching {
+                ProfileStore.getInstance().getOrCreateProfile(PRIVATE_PROFILE_NAME)
+                WebViewCompat.setProfile(created, PRIVATE_PROFILE_NAME)
+            }
+        }
+
         updateTab(tabId) { it.copy(webView = created) }
         // Loading is owned by the UI through ensureActiveWebView(), which checks
         // webView.url first. Loading here as well caused duplicate navigations.
         return created
+    }
+
+    fun updateWebViewContext(context: Context) {
+        _tabs.value.forEach { tab ->
+            (tab.webView as? AMzWebView)?.setActivityContext(context)
+        }
+        viewsAwaitingRelease.forEach { view ->
+            (view as? AMzWebView)?.setActivityContext(context)
+        }
     }
 
     fun captureThumbnail(tabId: String) {
@@ -196,13 +229,22 @@ class TabManagerViewModel : ViewModel() {
 
     fun closeTab(id: String) {
         val target = _tabs.value.find { it.id == id }
-        target?.webView?.destroy()
+        val webView = target?.webView
+        val wasLastPrivate = target?.isPrivate == true && _tabs.value.count { it.isPrivate } == 1
+
+        if (webView != null) {
+            if (webView.parent != null) {
+                // Compose still owns the view. Destroy it in AndroidView.onRelease.
+                viewsAwaitingRelease += webView
+                if (wasLastPrivate) privateProfileClearPending = true
+            } else {
+                destroyWebView(webView)
+            }
+        }
 
         val remaining = _tabs.value.filterNot { it.id == id }
-        if (target?.isPrivate == true && remaining.none { it.isPrivate }) {
-            CookieManager.getInstance().removeAllCookies(null)
-            CookieManager.getInstance().flush()
-            WebStorage.getInstance().deleteAllData()
+        if (wasLastPrivate && multiProfileSupported && webView?.parent == null) {
+            clearPrivateProfile()
         }
 
         if (remaining.isEmpty()) {
@@ -217,11 +259,58 @@ class TabManagerViewModel : ViewModel() {
         }
     }
 
+    /** Called by AndroidView.onRelease after Compose detaches the WebView. */
+    fun releaseWebView(webView: WebView) {
+        if (!viewsAwaitingRelease.remove(webView)) return
+        destroyWebView(webView)
+        if (privateProfileClearPending) {
+            privateProfileClearPending = false
+            clearPrivateProfile()
+        }
+    }
+
+    private fun destroyWebView(webView: WebView) {
+        runCatching {
+            (webView.parent as? ViewGroup)?.removeView(webView)
+            webView.destroy()
+        }
+        viewsAwaitingRelease -= webView
+    }
+
+    private fun handleRendererGone(view: WebView) {
+        val tab = _tabs.value.firstOrNull { it.webView === view } ?: return
+        val url = view.url.orEmpty()
+        destroyWebView(view)
+        updateTab(tab.id) {
+            it.copy(
+                webView = null,
+                url = url,
+                progress = 0,
+                canGoBack = false,
+                canGoForward = false
+            )
+        }
+    }
+
+    private fun clearPrivateProfile() {
+        if (!multiProfileSupported) return
+        runCatching {
+            val profile = ProfileStore.getInstance().getOrCreateProfile(PRIVATE_PROFILE_NAME)
+            profile.webStorage.deleteAllData()
+            // Await the removal callback before flushing, and never touch the
+            // default profile's cookies or storage.
+            profile.cookieManager.removeAllCookies { profile.cookieManager.flush() }
+        }
+    }
+
     fun toPersistedTabs(): List<PersistedTab> =
         _tabs.value.filterNot { it.isPrivate }.map { PersistedTab(it.id, it.title, it.url) }
 
     override fun onCleared() {
-        _tabs.value.forEach { it.webView?.destroy() }
+        (_tabs.value.mapNotNull { it.webView } + viewsAwaitingRelease).distinct().forEach {
+            destroyWebView(it)
+        }
+        if (multiProfileSupported) clearPrivateProfile()
         super.onCleared()
     }
 }
