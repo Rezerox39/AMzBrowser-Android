@@ -1,16 +1,17 @@
 package com.amz.browser
 
-import android.content.ContentValues
 import android.content.Context
-import android.os.Build
-import android.os.Environment
-import android.provider.MediaStore
+import java.io.File
 import java.io.PrintWriter
 import java.io.StringWriter
 
 object CrashReporter {
 
+    private const val MaxReports = 3
+    private const val MaxReportBytes = 64 * 1024
+
     fun install(context: Context) {
+        val appContext = context.applicationContext
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             val sw = StringWriter()
@@ -21,21 +22,23 @@ object CrashReporter {
                 append("Time: ").append(System.currentTimeMillis()).append('\n')
                 append(sw.toString())
             }
-            runCatching { writeReport(context, report) }
+            runCatching { writeReport(appContext, report) }
             previous?.uncaughtException(thread, throwable)
         }
     }
 
+    /** Crash dumps stay in app-private storage: no public Downloads, no permission. */
     private fun writeReport(context: Context, report: String) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
-        val values = ContentValues().apply {
-            put(MediaStore.Downloads.DISPLAY_NAME, "amz_crash.txt")
-            put(MediaStore.Downloads.MIME_TYPE, "text/plain")
-            put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/OpenCode")
+        val directory = File(context.filesDir, "crash-reports")
+        if (!directory.isDirectory && !directory.mkdirs()) return
+        val file = File(directory, "amz-crash-${System.currentTimeMillis()}.txt")
+        file.writeText(report.take(MaxReportBytes), Charsets.UTF_8)
+
+        directory.listFiles { candidate ->
+            candidate.name.startsWith("amz-crash-") && candidate.name.endsWith(".txt")
         }
-        val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return
-        context.contentResolver.openOutputStream(uri)?.use { stream ->
-            stream.write(report.toByteArray(Charsets.UTF_8))
-        }
+            ?.sortedByDescending { it.lastModified() }
+            ?.drop(MaxReports)
+            ?.forEach { it.delete() }
     }
 }

@@ -2,7 +2,9 @@ package com.amz.browser.browser
 
 import android.graphics.Bitmap
 import android.net.Uri
+import android.net.http.SslError
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.SslErrorHandler
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -78,6 +80,11 @@ class AMzWebViewClient(
 
         if (request.isForMainFrame) currentMainHost = uri.host?.lowercase()
         return false
+    }
+
+    override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
+        // Never proceed past a certificate error; WebView shows its own error page.
+        handler?.cancel()
     }
 
     override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
