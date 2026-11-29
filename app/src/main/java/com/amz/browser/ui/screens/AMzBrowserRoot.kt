@@ -38,6 +38,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -118,6 +120,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selectableGroup
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -1412,6 +1420,7 @@ private fun AMzFloatingNavPanel(
                             modifier = Modifier
                                 .weight(1f)
                                 .focusRequester(focusRequester)
+                                .semantics { contentDescription = "Address bar" }
                                 .onFocusChanged { focus ->
                                     focused = focus.isFocused
                                     if (focus.isFocused && state != OmniboxState.Editing) {
@@ -1541,6 +1550,10 @@ private fun AMzTabSwitcherOverlay(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable { onSelect(tab.id) }
+                            .semantics {
+                                role = Role.Button
+                                contentDescription = "Open ${tab.title.ifBlank { "New Tab" }}"
+                            }
                     ) {
                         Column(modifier = Modifier.fillMaxWidth()) {
                             Box(
@@ -1570,6 +1583,10 @@ private fun AMzTabSwitcherOverlay(
                                         .clip(CircleShape)
                                         .background(palette.card.copy(alpha = 0.85f))
                                         .clickable { onCloseTab(tab.id) }
+                                        .semantics {
+                                            role = Role.Button
+                                            contentDescription = "Close ${tab.title.ifBlank { "New Tab" }}"
+                                        }
                                 ) {
                                     androidx.compose.material3.Icon(
                                         Icons.Rounded.Close,
@@ -1627,11 +1644,18 @@ private fun AMzTabSwitcherOverlay(
             Button(
                 onClick = onNewTab,
                 shape = CircleShape,
-                colors = ButtonDefaults.buttonColors(containerColor = palette.accent)
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = palette.accent,
+                    contentColor = Color.White
+                )
             ) {
-                androidx.compose.material3.Icon(Icons.Rounded.Add, contentDescription = null)
+                androidx.compose.material3.Icon(
+                    Icons.Rounded.Add,
+                    contentDescription = null,
+                    tint = Color.White
+                )
                 Spacer(Modifier.width(4.dp))
-                Text("New Tab")
+                Text("New Tab", color = Color.White)
             }
             TextButton(onClick = onDone) {
                 Text("Done", color = palette.accent, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
@@ -1681,7 +1705,38 @@ private fun SettingSwitchRow(
                 checkedTrackColor = palette.accent,
                 uncheckedThumbColor = Color.White,
                 uncheckedTrackColor = palette.fill
-            )
+            ),
+            modifier = Modifier.semantics { contentDescription = label }
+        )
+    }
+}
+
+@Composable
+private fun SetupSwitchRow(
+    label: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    val palette = LocalAMzPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .toggleable(value = checked, role = Role.Switch, onValueChange = onCheckedChange)
+            .semantics { contentDescription = label },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(label, color = palette.textPrimary)
+        Switch(
+            checked = checked,
+            onCheckedChange = null,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color.White,
+                checkedTrackColor = palette.accent,
+                uncheckedThumbColor = Color.White,
+                uncheckedTrackColor = palette.fill
+            ),
+            modifier = Modifier.clearAndSetSemantics {}
         )
     }
 }
@@ -1714,21 +1769,28 @@ private fun <T> SettingChoiceRow(
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(999.dp))
                 .background(palette.fill)
-                .padding(3.dp),
+                .padding(3.dp)
+                .semantics { selectableGroup() },
             horizontalArrangement = Arrangement.SpaceEvenly
         ) {
             options.forEach { option ->
                 val active = option == selected
+                val optionLabel = labelFor(option)
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .weight(1f)
                         .clip(RoundedCornerShape(999.dp))
                         .background(if (active) palette.accent else Color.Transparent)
-                        .clickable { onSelect(option) }
+                        .selectable(
+                            selected = active,
+                            role = Role.RadioButton,
+                            onClick = { onSelect(option) }
+                        )
+                        .semantics { contentDescription = optionLabel }
                 ) {
                     Text(
-                        labelFor(option),
+                        optionLabel,
                         color = if (active) Color.White else palette.textSecondary,
                         fontSize = 13.sp,
                         fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
@@ -1839,8 +1901,10 @@ private fun AMzQuickMenuSheet(
                 }
 
                 LazyColumn(
-                    modifier = Modifier.fillMaxWidth(),
-                    contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 4.dp, bottom = 56.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .imePadding(),
+                    contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 4.dp, bottom = 72.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     item(key = "browsing") {
@@ -1961,14 +2025,25 @@ private fun AMzQuickMenuSheet(
                     item(key = "accent") {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text("Accent", color = palette.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Row(
+                                modifier = Modifier.semantics { selectableGroup() },
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
                                 AMzAccents.forEach { hex ->
+                                    val active = settings.accentHex == hex
                                     Box(
                                         modifier = Modifier
                                             .size(34.dp)
                                             .clip(CircleShape)
                                             .background(Color(hex))
-                                            .clickable { onUpdateSettings { it[SettingsRepo.ACCENT_HEX] = hex } }
+                                            .selectable(
+                                                selected = active,
+                                                role = Role.RadioButton,
+                                                onClick = {
+                                                    onUpdateSettings { it[SettingsRepo.ACCENT_HEX] = hex }
+                                                }
+                                            )
+                                            .semantics { contentDescription = "Accent $hex" }
                                     )
                                 }
                             }
@@ -2178,7 +2253,8 @@ private fun AMzSetupOverlay(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(999.dp))
-                                    .background(palette.fill),
+                                    .background(palette.fill)
+                                    .semantics { selectableGroup() },
                                 horizontalArrangement = Arrangement.SpaceEvenly
                             ) {
                                 ThemeMode.values().forEach { mode ->
@@ -2193,9 +2269,14 @@ private fun AMzSetupOverlay(
                                             .weight(1f)
                                             .clip(RoundedCornerShape(999.dp))
                                             .background(if (active) palette.accent else Color.Transparent)
-                                            .clickable {
-                                                onUpdateSettings { it[SettingsRepo.THEME_MODE] = mode.name }
-                                            },
+                                            .selectable(
+                                                selected = active,
+                                                role = Role.RadioButton,
+                                                onClick = {
+                                                    onUpdateSettings { it[SettingsRepo.THEME_MODE] = mode.name }
+                                                }
+                                            )
+                                            .semantics { contentDescription = label },
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Text(
@@ -2209,7 +2290,10 @@ private fun AMzSetupOverlay(
                                 }
                             }
                             Text("Accent", color = palette.textSecondary, fontSize = 14.sp)
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Row(
+                                modifier = Modifier.semantics { selectableGroup() },
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
                                 AMzAccents.forEach { hex ->
                                     val active = settings.accentHex == hex
                                     Box(
@@ -2217,7 +2301,14 @@ private fun AMzSetupOverlay(
                                             .size(38.dp)
                                             .clip(CircleShape)
                                             .background(Color(hex))
-                                            .clickable { onUpdateSettings { it[SettingsRepo.ACCENT_HEX] = hex } },
+                                            .selectable(
+                                                selected = active,
+                                                role = Role.RadioButton,
+                                                onClick = {
+                                                    onUpdateSettings { it[SettingsRepo.ACCENT_HEX] = hex }
+                                                }
+                                            )
+                                            .semantics { contentDescription = "Accent $hex" },
                                         contentAlignment = Alignment.Center
                                     ) {
                                         if (active) {
@@ -2234,13 +2325,11 @@ private fun AMzSetupOverlay(
                         }
                         else -> {
                             Text("How it feels", style = MaterialTheme.typography.headlineSmall, color = palette.textPrimary)
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                Text("Glass Blur", color = palette.textPrimary)
-                                Switch(checked = settings.glassBlur, onCheckedChange = { v -> onUpdateSettings { it[SettingsRepo.GLASS_BLUR] = v } })
+                            SetupSwitchRow("Glass Blur", settings.glassBlur) { v ->
+                                onUpdateSettings { it[SettingsRepo.GLASS_BLUR] = v }
                             }
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                Text("Gyro Tilt", color = palette.textPrimary)
-                                Switch(checked = settings.gyroTilt, onCheckedChange = { v -> onUpdateSettings { it[SettingsRepo.GYRO_TILT] = v } })
+                            SetupSwitchRow("Gyro Tilt", settings.gyroTilt) { v ->
+                                onUpdateSettings { it[SettingsRepo.GYRO_TILT] = v }
                             }
                         }
                     }

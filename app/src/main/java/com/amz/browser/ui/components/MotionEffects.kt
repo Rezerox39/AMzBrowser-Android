@@ -12,7 +12,8 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -20,57 +21,64 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.Role
 import com.amz.browser.ui.theme.LocalAMzPalette
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.collect
 
+/**
+ * Clickable modifier with the jelly press animation. The click itself comes
+ * from [clickable] so TalkBack, keyboard focus and [Role.Button] semantics all
+ * work; the interaction source only drives the visual scale animation.
+ */
 fun Modifier.jellyClickable(
     enabled: Boolean = true,
     onClick: () -> Unit
 ): Modifier = composed {
     val scale = remember { Animatable(1f) }
-    val scope = rememberCoroutineScope()
+    val interactionSource = remember { MutableInteractionSource() }
+
+    LaunchedEffect(interactionSource) {
+        interactionSource.interactions.collect { interaction ->
+            when (interaction) {
+                is PressInteraction.Press -> scale.animateTo(
+                    targetValue = 0.92f,
+                    animationSpec = spring(
+                        dampingRatio = 0.75f,
+                        stiffness = Spring.StiffnessMediumLow
+                    )
+                )
+                is PressInteraction.Release, is PressInteraction.Cancel -> {
+                    scale.animateTo(
+                        targetValue = 1.04f,
+                        animationSpec = spring(dampingRatio = 0.5f, stiffness = Spring.StiffnessMedium)
+                    )
+                    scale.animateTo(
+                        targetValue = 1f,
+                        animationSpec = spring(dampingRatio = 0.75f, stiffness = Spring.StiffnessMediumLow)
+                    )
+                }
+            }
+        }
+    }
 
     this
         .graphicsLayer {
             scaleX = scale.value
             scaleY = scale.value
         }
-        .pointerInput(enabled, onClick) {
-            if (!enabled) return@pointerInput
-            detectTapGestures(
-                onPress = {
-                    scope.launch {
-                        scale.animateTo(
-                            targetValue = 0.92f,
-                            animationSpec = spring(
-                                dampingRatio = 0.75f,
-                                stiffness = Spring.StiffnessMediumLow
-                            )
-                        )
-                    }
-                    val released = tryAwaitRelease()
-                    scope.launch {
-                        scale.animateTo(
-                            targetValue = 1.04f,
-                            animationSpec = spring(dampingRatio = 0.5f, stiffness = Spring.StiffnessMedium)
-                        )
-                        scale.animateTo(
-                            targetValue = 1f,
-                            animationSpec = spring(dampingRatio = 0.75f, stiffness = Spring.StiffnessMediumLow)
-                        )
-                    }
-                    if (released) onClick()
-                }
-            )
-        }
+        .clickable(
+            interactionSource = interactionSource,
+            indication = null,
+            enabled = enabled,
+            role = Role.Button,
+            onClick = onClick
+        )
 }
 
 /**
