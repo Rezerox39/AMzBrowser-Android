@@ -67,6 +67,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.MoreHoriz
@@ -205,33 +206,6 @@ private fun siteIconFor(host: String): Int? = when {
     else -> null
 }
 
-/**
- * Watches drag direction without consuming events, so the WebView and lazy
- * lists still scroll normally. Dragging down reveals the nav panel; dragging
- * up hides it while reading a long page.
- */
-private fun Modifier.panelScrollWatcher(onScrollDown: (Boolean) -> Unit): Modifier =
-    pointerInput(Unit) {
-        awaitPointerEventScope {
-            while (true) {
-                val down = awaitPointerEvent(PointerEventPass.Initial)
-                val pointerId = down.changes.firstOrNull { it.pressed }?.id ?: continue
-                val startY = down.changes.first { it.id == pointerId }.position.y
-                var signaled = false
-                while (true) {
-                    val event = awaitPointerEvent(PointerEventPass.Initial)
-                    val change = event.changes.firstOrNull { it.id == pointerId } ?: break
-                    if (!change.pressed) break
-                    val dy = change.position.y - startY
-                    if (!signaled && abs(dy) > 24f) {
-                        onScrollDown(dy > 0f)
-                        signaled = true
-                    }
-                }
-            }
-        }
-    }
-
 @Composable
 fun AMzBrowserRoot(
     initialUrl: String?,
@@ -239,6 +213,7 @@ fun AMzBrowserRoot(
     tabManager: TabManagerViewModel = viewModel()
 ) {
     val context = LocalContext.current
+    val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     // One process-wide repo backs both Compose and the WebView clients. The
     // clients read its StateFlow at call time, so toggles affect open pages.
@@ -275,6 +250,10 @@ fun AMzBrowserRoot(
     var panelExpanded by remember { mutableStateOf(true) }
     var panelHeightPx by remember { mutableIntStateOf(0) }
     var tabsRestored by remember { mutableStateOf(false) }
+    // Plain array, not Compose state: scroll events only reset the panel when
+    // the accumulated movement crosses the 12dp hysteresis threshold.
+    val panelScrollAccum = remember { floatArrayOf(0f) }
+    val panelHysteresisPx = with(density) { 12.dp.toPx() }
 
     // A search results page can block hundreds of ad/tracker requests. Writing
     // one DataStore transaction per request caused a recomposition storm that
@@ -475,6 +454,14 @@ fun AMzBrowserRoot(
         applyNavigation(rawInput, hasGesture = true)
     }
 
+    fun sharePage() {
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, activeTab.url.ifBlank { "AMz Browser" })
+        }
+        context.startActivity(Intent.createChooser(shareIntent, "Share link"))
+    }
+
     LaunchedEffect(initialUrl) {
         if (!initialUrl.isNullOrBlank()) navigate(initialUrl)
     }
@@ -513,7 +500,6 @@ fun AMzBrowserRoot(
             val hazeState: HazeState? = if (activeTab.url.isBlank()) baseHazeState else null
             val fingerTracker = remember { FingerTracker() }
 
-            val density = LocalDensity.current
             val measuredPanelHeight = with(density) { panelHeightPx.toDp() }
             val panelShift by animateDpAsState(
                 targetValue = if (panelExpanded) 0.dp else measuredPanelHeight + 12.dp,
@@ -545,7 +531,7 @@ fun AMzBrowserRoot(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(bottom = contentBottomInset)
-                        .panelScrollWatcher { scrollingDown -> panelExpanded = !scrollingDown }
+                        .imePadding()
                 ) {
                     if (activeTab.url.isBlank()) {
                         // Only the app-drawn aurora is a blur source.
@@ -591,6 +577,20 @@ fun AMzBrowserRoot(
                                         (view.parent as? ViewGroup)?.removeView(view)
                                         if (view is AMzWebView) view.setActivityContext(hostContext)
                                         view.setBackgroundColor(palette.background.toArgb())
+                                        panelScrollAccum[0] = 0f
+                                        view.setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
+                                            // WebView scrollY grows when the content moves up
+                                            // under the finger (finger-up): collapse. A
+                                            // shrinking scrollY means finger-down: expand.
+                                            panelScrollAccum[0] += (scrollY - oldScrollY).toFloat()
+                                            if (panelScrollAccum[0] >= panelHysteresisPx) {
+                                                panelExpanded = false
+                                                panelScrollAccum[0] = 0f
+                                            } else if (panelScrollAccum[0] <= -panelHysteresisPx) {
+                                                panelExpanded = true
+                                                panelScrollAccum[0] = 0f
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -645,7 +645,7 @@ fun AMzBrowserRoot(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .height(120.dp)
+                        .height(contentBottomInset)
                         .background(
                             Brush.verticalGradient(
                                 listOf(Color.Transparent, palette.background.copy(alpha = 0.96f))
@@ -739,13 +739,16 @@ fun AMzBrowserRoot(
                     onBack = { activeTab.webView?.goBack() },
                     onForward = { activeTab.webView?.goForward() },
                     onReload = { activeTab.webView?.reload() },
-                    onShare = {
-                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                            type = "text/plain"
-                            putExtra(Intent.EXTRA_TEXT, activeTab.url.ifBlank { "AMz Browser" })
-                        }
-                        context.startActivity(Intent.createChooser(shareIntent, "Share link"))
+                    onHome = {
+                        showTabs = false
+                        showMenu = false
+                        showLibrary = false
+                        showFind = false
+                        findQuery = ""
+                        panelExpanded = true
+                        tabManager.resetTab(activeTab.id)
                     },
+                    onShare = { sharePage() },
                     onTabs = {
                         tabManager.captureThumbnail(activeTab.id)
                         showTabs = true
@@ -862,6 +865,10 @@ fun AMzBrowserRoot(
                                 showToast("Limited private mode on this device")
                             }
                             tabManager.openNewTab(isPrivate = !activeTab.isPrivate)
+                            showMenu = false
+                        },
+                        onShare = {
+                            sharePage()
                             showMenu = false
                         },
                         onToggleShieldForSite = { disabled ->
@@ -1177,6 +1184,7 @@ private fun AMzFloatingNavPanel(
     onBack: () -> Unit,
     onForward: () -> Unit,
     onReload: () -> Unit,
+    onHome: () -> Unit,
     onShare: () -> Unit,
     onTabs: () -> Unit,
     onMenu: () -> Unit,
@@ -1214,11 +1222,14 @@ private fun AMzFloatingNavPanel(
         }
     }
     LaunchedEffect(progress, currentUrl) {
-        if (progress >= 100 && currentUrl.isNotBlank()) submittedText = null
+        if (progress >= 100 && currentUrl.isNotBlank()) {
+            submittedText = null
+            if (state == OmniboxState.Loaded) state = OmniboxState.Idle
+        }
     }
 
-    fun stopEditing() {
-        state = OmniboxState.Idle
+    fun stopEditing(target: OmniboxState = OmniboxState.Idle) {
+        state = target
         suggestions = emptyList()
         keyboard?.hide()
         focusRequester.freeFocus()
@@ -1228,7 +1239,7 @@ private fun AMzFloatingNavPanel(
         val input = text.trim()
         if (input.isBlank()) return
         submittedText = input
-        stopEditing()
+        stopEditing(OmniboxState.Loaded)
         onSubmit(input)
     }
 
@@ -1339,7 +1350,7 @@ private fun AMzFloatingNavPanel(
                                             selection = TextRange(0, fieldValue.text.length)
                                         )
                                     } else if (!focus.isFocused && state == OmniboxState.Editing) {
-                                        state = OmniboxState.Idle
+                                        state = if (submittedText != null) OmniboxState.Loaded else OmniboxState.Idle
                                         suggestions = emptyList()
                                     }
                                 },
@@ -1393,8 +1404,8 @@ private fun AMzFloatingNavPanel(
                     Box(Modifier.size(44.dp).alpha(if (canGoForward) 1f else 0.4f).jellyClickable(canGoForward) { onForward() }, contentAlignment = Alignment.Center) {
                         androidx.compose.material3.Icon(Icons.AutoMirrored.Rounded.ArrowForward, contentDescription = "Forward", tint = palette.accent)
                     }
-                    Box(Modifier.size(44.dp).jellyClickable { onShare() }, contentAlignment = Alignment.Center) {
-                        androidx.compose.material3.Icon(Icons.Rounded.Share, contentDescription = "Share", tint = palette.accent)
+                    Box(Modifier.size(44.dp).jellyClickable { onHome() }, contentAlignment = Alignment.Center) {
+                        androidx.compose.material3.Icon(Icons.Rounded.Home, contentDescription = "Home", tint = palette.accent)
                     }
                     Box(Modifier.size(44.dp).jellyClickable { onTabs() }, contentAlignment = Alignment.Center) {
                         androidx.compose.material3.Icon(Icons.Rounded.Tab, contentDescription = "Tabs", tint = palette.accent)
@@ -1704,6 +1715,7 @@ private fun AMzQuickMenuSheet(
     onToggleDesktop: () -> Unit,
     onOpenLibrary: (Int) -> Unit,
     onTogglePrivate: () -> Unit,
+    onShare: () -> Unit,
     onToggleShieldForSite: (Boolean) -> Unit,
     onUpdateSettings: ((androidx.datastore.preferences.core.MutablePreferences) -> Unit) -> Unit,
     onClearData: () -> Unit
@@ -1774,6 +1786,7 @@ private fun AMzQuickMenuSheet(
                     item(key = "actions_two") {
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                             MenuTile("Desktop", Icons.Rounded.Computer, isDesktop, Modifier.weight(1f), onToggleDesktop)
+                            MenuTile("Share", Icons.Rounded.Share, false, Modifier.weight(1f), onShare)
                             MenuTile("Downloads", Icons.Rounded.Download, false, Modifier.weight(1f)) { onOpenLibrary(2) }
                             MenuTile("History", Icons.Rounded.History, false, Modifier.weight(1f)) { onOpenLibrary(1) }
                         }

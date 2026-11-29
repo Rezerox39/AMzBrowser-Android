@@ -253,6 +253,23 @@ class TabManagerViewModel : ViewModel() {
         return next.id
     }
 
+    /** Returns one tab to a clean Start Page without affecting other tabs. */
+    fun resetTab(id: String) {
+        val target = _tabs.value.find { it.id == id } ?: return
+        val webView = target.webView
+        if (webView != null) {
+            if (webView.parent != null) {
+                // AndroidView.onRelease destroys it after Compose detaches it.
+                viewsAwaitingRelease += webView
+            } else {
+                destroyWebView(webView)
+            }
+        }
+        _tabs.value = _tabs.value.map {
+            if (it.id == id) BrowserTab(id = it.id, isPrivate = it.isPrivate) else it
+        }
+    }
+
     fun selectTab(id: String) {
         captureThumbnail(_activeTabId.value)
         if (_tabs.value.any { it.id == id }) {
