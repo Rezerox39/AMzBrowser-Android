@@ -65,6 +65,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : ComponentActivity(), BrowserHost {
@@ -335,11 +336,15 @@ class MainActivity : ComponentActivity(), BrowserHost {
         }
     }
 
+    /** Blank and about:blank both mean the start page, never a real document. */
+    private fun startPageUrl(url: String?): String =
+        if (url.isNullOrBlank() || url == "about:blank") "" else url
+
     private fun showActiveTab() {
         val tab = currentTab() ?: return
         activeId = tab.id
         val hostTab = hostTabs.getOrPut(tab.id) { HostTab(tab.id) }
-        val url = hostTab.lastUrl.ifBlank { tab.url }
+        val url = startPageUrl(hostTab.lastUrl.ifBlank { tab.url })
         if (url.isBlank()) {
             homeView?.let { present(it) }
             hostTab.webView?.visibility = View.GONE
@@ -400,7 +405,7 @@ class MainActivity : ComponentActivity(), BrowserHost {
         webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
             downloadController?.enqueue(url, userAgent, contentDisposition, mimeType)
         }
-        hostTab.lastUrl = tab.url
+        hostTab.lastUrl = startPageUrl(tab.url)
         hostTab.lastTitle = tab.title
         return webView
     }
@@ -708,7 +713,7 @@ class MainActivity : ComponentActivity(), BrowserHost {
 
     private fun goHome() {
         val tab = currentTab() ?: return
-        RustApi.tabUpdate(tab.id, url = "", save = true)
+        RustApi.tabUpdate(tab.id, title = "Start Page", url = "", save = true)
         hostTabs[tab.id]?.let { hostTab ->
             hostTab.loaded = false
             hostTab.lastUrl = ""
@@ -811,7 +816,6 @@ class MainActivity : ComponentActivity(), BrowserHost {
         (webView.parent as? ViewGroup)?.removeView(webView)
         runCatching {
             webView.stopLoading()
-            webView.loadUrl("about:blank")
             webView.clearHistory()
             webView.removeAllViews()
             webView.destroy()
@@ -832,6 +836,9 @@ class MainActivity : ComponentActivity(), BrowserHost {
     // --------------------------------------------------------- BrowserHost
 
     override fun onPageStarted(tabId: String, url: String) {
+        // about:blank only appears while a WebView is torn down; never let it
+        // replace the saved tab URL or the start page.
+        if (startPageUrl(url).isEmpty()) return
         val hostTab = hostTabs.getOrPut(tabId) { HostTab(tabId) }
         hostTab.lastUrl = url
         hostTab.loaded = true
@@ -857,6 +864,7 @@ class MainActivity : ComponentActivity(), BrowserHost {
     }
 
     override fun onPageFinished(tabId: String, url: String, title: String, blockedCount: Int) {
+        if (startPageUrl(url).isEmpty()) return
         val hostTab = hostTabs.getOrPut(tabId) { HostTab(tabId) }
         hostTab.lastUrl = url
         hostTab.lastTitle = title
@@ -884,6 +892,7 @@ class MainActivity : ComponentActivity(), BrowserHost {
         canGoBack: Boolean,
         canGoForward: Boolean,
     ) {
+        if (startPageUrl(url).isEmpty()) return
         hostTabs[tabId]?.lastUrl = url
         RustApi.tabUpdate(tabId, url = url, save = false)
         if (tabId == activeId) {
@@ -1662,6 +1671,7 @@ class MainActivity : ComponentActivity(), BrowserHost {
     }
 
     private fun warmShield() {
+        if (!shieldWarmStarted.compareAndSet(false, true)) return
         Thread {
             runCatching { RustApi.refreshShield() }
             runOnUiThread {
@@ -1808,5 +1818,6 @@ class MainActivity : ComponentActivity(), BrowserHost {
         private const val DESKTOP_USER_AGENT =
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         private val EXTERNAL_SCHEMES = setOf("intent", "market", "tel", "mailto", "sms", "geo")
+        private val shieldWarmStarted = AtomicBoolean(false)
     }
 }
