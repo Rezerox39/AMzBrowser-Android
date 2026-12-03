@@ -104,6 +104,7 @@ class MainActivity : ComponentActivity(), BrowserHost {
     private val uiHandler = Handler(Looper.getMainLooper())
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var downloadDialogJob: Job? = null
+    private var activePanel: AlertDialog? = null
 
     private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
     private var fullscreenView: View? = null
@@ -157,6 +158,7 @@ class MainActivity : ComponentActivity(), BrowserHost {
         pendingFileCallback = null
         pendingSuggestion?.let { uiHandler.removeCallbacks(it) }
         downloadDialogJob?.cancel()
+        dismissPanel()
         // Downloads are process-scoped; keep them alive across recreation.
         uiScope.cancel()
         fullscreenView?.let { (it.parent as? ViewGroup)?.removeView(it) }
@@ -1048,9 +1050,10 @@ class MainActivity : ComponentActivity(), BrowserHost {
             "Settings",
             "Close tab",
         )
-        AlertDialog.Builder(this)
+        showPanel(AlertDialog.Builder(this)
             .setTitle(currentTitle())
             .setItems(items) { _, index ->
+                dismissPanel()
                 when (index) {
                     0 -> openNewTab()
                     1 -> openNewTab(private = true)
@@ -1069,7 +1072,7 @@ class MainActivity : ComponentActivity(), BrowserHost {
                 }
             }
             .setNegativeButton("Cancel", null)
-            .show()
+        )
     }
 
     private fun showTabs() {
@@ -1114,11 +1117,11 @@ class MainActivity : ComponentActivity(), BrowserHost {
             setOnClickListener { openNewTab(private = true) }
         }
         container.addView(privateTab, LinearLayout.LayoutParams(MATCH, dp(44)).apply { topMargin = dp(4) })
-        AlertDialog.Builder(this)
+        showPanel(AlertDialog.Builder(this)
             .setTitle("Tabs")
             .setView(ScrollView(this).apply { addView(container) })
             .setNegativeButton("Close", null)
-            .show()
+        )
     }
 
     private fun showBookmarks() {
@@ -1170,11 +1173,11 @@ class MainActivity : ComponentActivity(), BrowserHost {
             }
         }
         container.addView(clear, LinearLayout.LayoutParams(MATCH, dp(44)))
-        AlertDialog.Builder(this)
+        showPanel(AlertDialog.Builder(this)
             .setTitle("Bookmarks")
             .setView(ScrollView(this).apply { addView(container) })
             .setNegativeButton("Close", null)
-            .show()
+        )
     }
 
     private fun showHistory() {
@@ -1201,11 +1204,11 @@ class MainActivity : ComponentActivity(), BrowserHost {
             }
         }
         container.addView(clear, LinearLayout.LayoutParams(MATCH, dp(44)).apply { topMargin = dp(8) })
-        AlertDialog.Builder(this)
+        showPanel(AlertDialog.Builder(this)
             .setTitle("History")
             .setView(ScrollView(this).apply { addView(container) })
             .setNegativeButton("Close", null)
-            .show()
+        )
     }
 
     private fun showDownloads() {
@@ -1236,7 +1239,10 @@ class MainActivity : ComponentActivity(), BrowserHost {
         dialog.setOnDismissListener {
             downloadDialogJob?.cancel()
             downloadDialogJob = null
+            if (activePanel === dialog) activePanel = null
         }
+        activePanel?.dismiss()
+        activePanel = dialog
         dialog.show()
     }
 
@@ -1359,11 +1365,11 @@ class MainActivity : ComponentActivity(), BrowserHost {
             }
         }
         container.addView(refresh, LinearLayout.LayoutParams(MATCH, dp(44)).apply { topMargin = dp(8) })
-        AlertDialog.Builder(this)
+        showPanel(AlertDialog.Builder(this)
             .setTitle("Shield report")
             .setView(container)
             .setNegativeButton("Close", null)
-            .show()
+        )
     }
 
     private fun shieldStatsText(): String =
@@ -1489,11 +1495,11 @@ class MainActivity : ComponentActivity(), BrowserHost {
             setTextColor(colorTextSecondary())
             setPadding(0, 0, 0, dp(8))
         })
-        AlertDialog.Builder(this)
+        showPanel(AlertDialog.Builder(this)
             .setTitle("Settings")
             .setView(ScrollView(this).apply { addView(container) })
             .setNegativeButton("Close", null)
-            .show()
+        )
     }
 
     private fun showFind() {
@@ -1524,11 +1530,11 @@ class MainActivity : ComponentActivity(), BrowserHost {
         })
         buttons.addView(smallButton("Clear") { webView.clearMatches() })
         row.addView(buttons)
-        AlertDialog.Builder(this)
+        showPanel(AlertDialog.Builder(this)
             .setTitle("Find in page")
             .setView(row)
             .setNegativeButton("Close", null)
-            .show()
+        )
     }
 
     private fun toggleBookmark() {
@@ -1596,6 +1602,26 @@ class MainActivity : ComponentActivity(), BrowserHost {
         hostTabs.values.forEach { hostTab ->
             hostTab.webView?.settings?.textZoom = state.settings.textZoom
         }
+    }
+
+    /**
+     * Only one browser panel is visible at a time. Panels reopen themselves
+     * after mutations (remove bookmark, clear history), so replacing the old
+     * dialog prevents stale copies from stacking underneath the new one.
+     */
+    private fun showPanel(builder: AlertDialog.Builder): AlertDialog {
+        activePanel?.dismiss()
+        val dialog = builder.create()
+        activePanel = dialog
+        dialog.setOnDismissListener { if (activePanel === dialog) activePanel = null }
+        dialog.show()
+        return dialog
+    }
+
+    private fun dismissPanel() {
+        val dialog = activePanel
+        activePanel = null
+        dialog?.dismiss()
     }
 
     private fun confirm(title: String, message: String, action: () -> Unit) {
