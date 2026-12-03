@@ -1,12 +1,9 @@
--keepattributes *Annotation*, InnerClasses
--dontnote kotlinx.serialization.AnnotationsKt
--keepclassmembers class kotlinx.serialization.json.** {
-    *** Companion;
+# Native Rust core is reached through one static native method.
+-keep class com.amz.browser.rust.RustBridge { *; }
+-keepclasseswithmembernames class * {
+    native <methods>;
 }
--keepclasseswithmembers class kotlinx.serialization.json.** {
-    kotlinx.serialization.KSerializer serializer(...);
-}
--keep,includedescriptorclasses class com.amz.browser.data.**$$serializer { *; }
--keepclassmembers class com.amz.browser.data.** {
-    *** Companion;
-}
+
+# Keep line numbers useful for crash reports without shipping full debug info.
+-keepattributes SourceFile,LineNumberTable
+-renamesourcefileattribute SourceFile

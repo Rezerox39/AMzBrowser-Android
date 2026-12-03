@@ -18,3 +18,7 @@ Thumbs.db
 # Keystores / secrets
 *.jks
 *.keystore
+
+# Rust
+rust/**/target/
+app/src/main/jniLibs/

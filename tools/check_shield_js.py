@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Parse the JavaScript injected by ShieldInjector with node --check."""
+"""Parse the JavaScript injected by ShieldScript with node --check."""
 from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
 
-SOURCE = Path("app/src/main/java/com/amz/browser/shield/ShieldInjector.kt")
+SOURCE = Path("app/src/main/java/com/amz/browser/shield/ShieldScript.kt")
 PATTERN = re.compile(
-    r'(?:private\s+)?const\s+val\s+(\w*SCRIPT)\s*=\s*"""(.*?)"""',
+    r'(?:private\s+)?const\s+val\s+(\w+)\s*=\s*"""(.*?)"""',
     re.DOTALL,
 )
 
@@ -34,9 +34,9 @@ def main() -> int:
                 print(f"{name}: invalid JavaScript", file=sys.stderr)
                 print(result.stderr, file=sys.stderr)
                 return result.returncode
-    print(f"Checked {len(scripts)} injected script(s): {', '.join(sorted(scripts))}")
+    print(f"Checked {len(scripts)} injected scripts")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())
