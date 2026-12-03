@@ -1301,19 +1301,19 @@ class MainActivity : ComponentActivity(), BrowserHost {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(8), dp(20), dp(8))
         }
-        container.addView(TextView(this).apply {
-            text = "${state.shieldStats.adsBlocked} ads blocked\n" +
-                "${state.shieldStats.popupsStopped} popups stopped\n" +
-                "${state.shieldStats.redirectsStopped} redirects stopped"
+        val stats = TextView(this).apply {
+            text = shieldStatsText()
             textSize = 14f
             setTextColor(colorText())
-        })
-        container.addView(TextView(this).apply {
+        }
+        container.addView(stats)
+        val hosts = TextView(this).apply {
             text = "${state.blocklistSize} hosts in the local blocklist"
             textSize = 12f
             setTextColor(colorTextSecondary())
             setPadding(0, dp(8), 0, dp(8))
-        })
+        }
+        container.addView(hosts)
         val shieldSwitch = Switch(this).apply {
             text = "Ad Shield"
             isChecked = state.settings.adShield
@@ -1348,11 +1348,12 @@ class MainActivity : ComponentActivity(), BrowserHost {
                         if (!uiAlive()) return@runOnUiThread
                         if (result?.refreshed == true) {
                             refreshState()
+                            stats.text = shieldStatsText()
+                            hosts.text = "${state.blocklistSize} hosts in the local blocklist"
                             toast("Shield list updated (${result.count} hosts)")
                         } else {
                             toast(result?.reason?.takeIf { it.isNotBlank() } ?: "Shield list update failed")
                         }
-                        showShield()
                     }
                 }.start()
             }
@@ -1364,6 +1365,11 @@ class MainActivity : ComponentActivity(), BrowserHost {
             .setNegativeButton("Close", null)
             .show()
     }
+
+    private fun shieldStatsText(): String =
+        "${state.shieldStats.adsBlocked} ads blocked\n" +
+            "${state.shieldStats.popupsStopped} popups stopped\n" +
+            "${state.shieldStats.redirectsStopped} redirects stopped"
 
     private fun showSettings() {
         val container = LinearLayout(this).apply {
