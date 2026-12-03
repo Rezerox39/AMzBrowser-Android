@@ -57,6 +57,12 @@ On the first launch after upgrading from v1.0.16, the app reads the old
 counters and settings into the Rust core. The old snapshot is left untouched so
 a rollback to 1.0.16 still works. Private tabs are never written to disk.
 
+The import only happens for an in-place update, which requires both APKs to be
+signed with the same key. The public CI artifacts are debug-signed with a
+per-run key, so installing the rewrite over a released v1.0.16 APK usually
+requires an uninstall first (and that removes the old app data). Sign both
+builds locally with the same keystore if you want to exercise the import.
+
 ## Deliberate limits
 
 - WebView rendering, file pickers, downloads publishing and lifecycle stay in
