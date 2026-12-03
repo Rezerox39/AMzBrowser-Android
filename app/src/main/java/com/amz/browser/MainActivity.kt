@@ -38,6 +38,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import androidx.webkit.ProfileStore
 import androidx.webkit.ScriptHandler
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
@@ -132,6 +133,16 @@ class MainActivity : ComponentActivity(), BrowserHost {
         super.onNewIntent(intent)
         setIntent(intent)
         intent.dataString?.takeIf { it.isNotBlank() }?.let { openUrl(it) }
+    }
+
+    override fun onPause() {
+        activeWebView()?.onPause()
+        super.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        activeWebView()?.onResume()
     }
 
     override fun onDestroy() {
@@ -316,6 +327,7 @@ class MainActivity : ComponentActivity(), BrowserHost {
         hostTab.webView?.let { return it }
         val webView = WebView(this)
         hostTab.webView = webView
+        attachProfile(webView, tab.isPrivate)
         webView.setBackgroundColor(colorBg())
         webView.settings.apply {
             javaScriptEnabled = true
@@ -349,6 +361,32 @@ class MainActivity : ComponentActivity(), BrowserHost {
         return webView
     }
 
+    /**
+     * Private tabs use a dedicated WebView profile when the installed WebView
+     * supports it. That keeps cookies and site storage out of the normal profile.
+     */
+    private fun attachProfile(webView: WebView, isPrivate: Boolean) {
+        if (!isPrivate) return
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) return
+        runCatching {
+            ProfileStore.getInstance().getOrCreateProfile(PRIVATE_PROFILE)
+            WebViewCompat.setProfile(webView, PRIVATE_PROFILE)
+        }
+    }
+
+    private fun clearPrivateProfileIfUnused() {
+        if (state.tabs.any { it.isPrivate }) return
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) return
+        runCatching {
+            val store = ProfileStore.getInstance()
+            store.getProfile(PRIVATE_PROFILE)?.let { profile ->
+                profile.cookieManager.removeAllCookies(null)
+                profile.webStorage.deleteAllData()
+            }
+            store.deleteProfile(PRIVATE_PROFILE)
+        }
+    }
+
     private fun attachShield(webView: WebView, tabId: String): ScriptHandler? {
         val hostTab = hostTabs[tabId] ?: return null
         hostTab.shieldHandler?.let { previous -> runCatching { previous.remove() } }
@@ -379,7 +417,9 @@ class MainActivity : ComponentActivity(), BrowserHost {
             setPadding(dp(22), dp(28), dp(22), dp(36))
         }
         content.addView(TextView(this).apply {
-            text = "AMz Browser"
+            text = state.settings.userName.trim().let { name ->
+                if (name.isEmpty()) "AMz Browser" else "Hi, $name"
+            }
             textSize = 30f
             setTextColor(colorText())
             setTypeface(typeface, android.graphics.Typeface.BOLD)
@@ -553,6 +593,7 @@ class MainActivity : ComponentActivity(), BrowserHost {
                 }.getOrDefault(emptyList())
                 if (generation != suggestionGeneration.get()) return@Thread
                 runOnUiThread {
+                    if (!uiAlive()) return@runOnUiThread
                     val field = omnibox ?: return@runOnUiThread
                     if (!field.hasFocus()) return@runOnUiThread
                     if (field.text.toString().trim() != current) return@runOnUiThread
@@ -655,6 +696,9 @@ class MainActivity : ComponentActivity(), BrowserHost {
         state.tabs.forEach { tab -> hostTabs.getOrPut(tab.id) { HostTab(tab.id) } }
         activeId = state.activeTabId
         showActiveTab()
+        if (private && !WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+            toast("This WebView shares private tabs with normal storage")
+        }
         if (url.isNotBlank()) openUrl(url)
         refreshChrome()
         return activeId
@@ -666,6 +710,7 @@ class MainActivity : ComponentActivity(), BrowserHost {
         state = RustApi.tabClose(id)
         state.tabs.forEach { tab -> hostTabs.getOrPut(tab.id) { HostTab(tab.id) } }
         activeId = state.activeTabId
+        clearPrivateProfileIfUnused()
         if (wasActive) {
             showActiveTab()
         } else {
@@ -1220,6 +1265,7 @@ class MainActivity : ComponentActivity(), BrowserHost {
                 Thread {
                     val result = runCatching { RustApi.refreshShield() }.getOrNull()
                     runOnUiThread {
+                        if (!uiAlive()) return@runOnUiThread
                         if (result?.refreshed == true) {
                             refreshState()
                             toast("Shield list updated (${result.count} hosts)")
@@ -1362,24 +1408,23 @@ class MainActivity : ComponentActivity(), BrowserHost {
         val buttons = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
         }
+        buttons.addView(smallButton("Find") {
+            val query = input.text.toString()
+            if (query.isNotBlank()) webView.findAllAsync(query)
+        })
         buttons.addView(smallButton("Previous") {
             if (input.text.isNotBlank()) webView.findNext(false)
         })
         buttons.addView(smallButton("Next") {
             if (input.text.isNotBlank()) webView.findNext(true)
         })
+        buttons.addView(smallButton("Clear") { webView.clearMatches() })
         row.addView(buttons)
-        val dialog = AlertDialog.Builder(this)
+        AlertDialog.Builder(this)
             .setTitle("Find in page")
             .setView(row)
-            .setPositiveButton("Find") { _, _ ->
-                val query = input.text.toString()
-                if (query.isNotBlank()) webView.findAllAsync(query)
-            }
-            .setNegativeButton("Clear") { _, _ -> webView.clearMatches() }
-            .create()
-        dialog.setOnDismissListener { webView.clearMatches() }
-        dialog.show()
+            .setNegativeButton("Close", null)
+            .show()
     }
 
     private fun toggleBookmark() {
@@ -1483,6 +1528,7 @@ class MainActivity : ComponentActivity(), BrowserHost {
         Thread {
             runCatching { RustApi.refreshShield() }
             runOnUiThread {
+                if (!uiAlive()) return@runOnUiThread
                 refreshState()
                 refreshHome()
             }
@@ -1528,8 +1574,11 @@ class MainActivity : ComponentActivity(), BrowserHost {
             android.content.res.Configuration.UI_MODE_NIGHT_YES
     }
 
+    private fun uiAlive(): Boolean = !isFinishing && !isDestroyed
+
     private fun toast(message: String) {
         runOnUiThread {
+            if (!uiAlive()) return@runOnUiThread
             Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
         }
     }
@@ -1610,11 +1659,15 @@ class MainActivity : ComponentActivity(), BrowserHost {
 
     private fun colorTextSecondary(): Int = if (dark) 0xFF9AA7B8.toInt() else 0xFF5B6B80.toInt()
 
-    private fun colorAccent(): Int = 0xFF0A84FF.toInt()
+    private fun colorAccent(): Int {
+        val configured = state.settings.accentHex.toInt()
+        return if (configured != 0) configured else 0xFF0A84FF.toInt()
+    }
 
     companion object {
         private const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
         private const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+        private const val PRIVATE_PROFILE = "amz-private"
         private const val DESKTOP_USER_AGENT =
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         private val EXTERNAL_SCHEMES = setOf("intent", "market", "tel", "mailto", "sms", "geo")

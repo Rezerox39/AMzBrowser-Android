@@ -301,7 +301,23 @@ impl Core {
     }
 
     fn save(&self) -> Result<(), String> {
-        let bytes = serde_json::to_vec_pretty(&self.data).map_err(|error| error.to_string())?;
+        // Private tabs are deliberately never written to disk. The in-memory
+        // state keeps them so switching tabs works, but a cold start must not
+        // resurrect private URLs.
+        let mut persisted = self.data.clone();
+        persisted.tabs.retain(|tab| !tab.is_private);
+        if persisted.tabs.is_empty() {
+            let tab = Tab::default();
+            persisted.active_tab_id = tab.id.clone();
+            persisted.tabs.push(tab);
+        } else if !persisted
+            .tabs
+            .iter()
+            .any(|tab| tab.id == persisted.active_tab_id)
+        {
+            persisted.active_tab_id = persisted.tabs.last().unwrap().id.clone();
+        }
+        let bytes = serde_json::to_vec_pretty(&persisted).map_err(|error| error.to_string())?;
         let temporary = self.state_path.with_extension("json.tmp");
         fs::write(&temporary, bytes).map_err(|error| format!("write state: {error}"))?;
         fs::rename(&temporary, &self.state_path).map_err(|error| format!("replace state: {error}"))
@@ -1064,6 +1080,16 @@ fn dispatch_json(request_json: &str) -> String {
             Some(value) if !value.trim().is_empty() => PathBuf::from(value),
             _ => return error_response("missing dataDir"),
         };
+        // Activity recreation calls init again. Keep the already-loaded state
+        // (including private tabs) instead of re-reading the on-disk snapshot.
+        {
+            let guard = CORE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(core) = guard.as_ref() {
+                if core.data_dir == data_dir {
+                    return core.state_response().to_string();
+                }
+            }
+        }
         let blocklist = request["blocklist"].as_str().unwrap_or("");
         match Core::open(data_dir, blocklist) {
             Ok(core) => {
