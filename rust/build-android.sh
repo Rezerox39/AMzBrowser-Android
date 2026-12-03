@@ -16,7 +16,7 @@ if [[ -z "${ANDROID_NDK_HOME:-}" ]]; then
 fi
 
 cd rust/amz-core
-cargo ndk -p 26 \
+cargo ndk --platform 26 \
   -t arm64-v8a -t armeabi-v7a -t x86_64 \
   -o ../../app/src/main/jniLibs \
   build --release
