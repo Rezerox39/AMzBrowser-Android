@@ -1,6 +1,9 @@
 package com.amz.browser.download
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.widget.Toast
 import com.amz.browser.download.engine.DownloadEngine
 import com.amz.browser.download.engine.DownloadHandle
 import com.amz.browser.download.engine.DownloadRequest
@@ -21,12 +24,28 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 /**
+ * Process-wide holder so a rotation or Activity recreation keeps the download
+ * list, pause/resume controls and in-flight transfers. The process itself is
+ * still the lifetime limit, exactly like the rest of the browser.
+ */
+object DownloadHost {
+    @Volatile
+    private var controller: DownloadController? = null
+
+    fun get(context: Context): DownloadController {
+        controller?.let { return it }
+        return synchronized(this) {
+            controller ?: DownloadController(context.applicationContext).also { controller = it }
+        }
+    }
+}
+
+/**
  * Android adapter for the proven segmented download engine. The engine itself is
  * platform-free; this class only supplies app storage, publication and lifecycle.
  */
 class DownloadController(
     context: Context,
-    private val onToast: (String) -> Unit,
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -35,13 +54,18 @@ class DownloadController(
     private val partsDir = File(appContext.filesDir, "amz-download-parts").apply { mkdirs() }
     private val handles = ConcurrentHashMap<String, DownloadHandle>()
     private val notified = ConcurrentHashMap.newKeySet<String>()
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private val _snapshots = MutableStateFlow<Map<String, DownloadSnapshot>>(emptyMap())
     val snapshots: StateFlow<Map<String, DownloadSnapshot>> = _snapshots.asStateFlow()
 
+    private fun notify(message: String) {
+        mainHandler.post { Toast.makeText(appContext, message, Toast.LENGTH_SHORT).show() }
+    }
+
     fun enqueue(url: String, userAgent: String?, contentDisposition: String?, mimeType: String?) {
         if (_snapshots.value.values.any { it.url == url && it.status.isActive }) {
-            onToast("Download already in progress")
+            notify("Download already in progress")
             return
         }
         val id = UUID.randomUUID().toString()
@@ -68,13 +92,13 @@ class DownloadController(
                 _snapshots.value = _snapshots.value + (id to snapshot)
                 when {
                     snapshot.status == DownloadStatus.Completed && notified.add(id) ->
-                        onToast("Downloaded ${snapshot.fileName}")
+                        notify("Downloaded ${snapshot.fileName}")
                     snapshot.status == DownloadStatus.Failed && notified.add(id) ->
-                        onToast("Download failed: ${snapshot.error?.message ?: "unknown error"}")
+                        notify("Download failed: ${snapshot.error?.message ?: "unknown error"}")
                 }
             }
         }
-        onToast("Starting ${request.fileNameOverride}")
+        notify("Starting ${request.fileNameOverride}")
     }
 
     fun pause(id: String) {

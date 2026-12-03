@@ -51,6 +51,10 @@ dependencies {
     implementation("androidx.core:core-splashscreen:1.0.1")
     implementation("androidx.activity:activity-ktx:1.10.0")
 
+    // Read the v1.0.16 DataStore once so bookmarks, history, tabs and settings
+    // survive the upgrade to the Rust core.
+    implementation("androidx.datastore:datastore-preferences:1.1.1")
+
     // Android System WebView enhancements: document-start scripts and darkening.
     implementation("androidx.webkit:webkit:1.12.1")
 

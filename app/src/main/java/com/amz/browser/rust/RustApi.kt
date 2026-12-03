@@ -73,6 +73,9 @@ object RustApi {
     @Synchronized
     fun initialize(context: Context): BrowserState {
         val dataDir = File(context.filesDir, "rust-core").apply { mkdirs() }
+        val stateFile = File(dataDir, "browser-state.json")
+        // A v1.0.16 install has the old DataStore snapshot but no Rust state.
+        val legacy = if (stateFile.exists()) null else LegacyImport.read(context)
         val blocklist = context.assets.open("blocklist_hosts.txt").bufferedReader().use { it.readText() }
         val response = raw(
             JSONObject()
@@ -82,6 +85,10 @@ object RustApi {
         )
         ensureOk(response)
         initialized = true
+        if (legacy != null) {
+            runCatching { LegacyImport.apply(legacy) }
+            return runCatching { state() }.getOrElse { parseState(response) }
+        }
         return parseState(response)
     }
 
@@ -243,6 +250,28 @@ object RustApi {
             )
         )
         return parseSettings(response.getJSONObject("settings"))
+    }
+
+    /** One-shot import of a v1.0.16 snapshot; see [LegacyImport]. */
+    fun importLegacy(
+        settings: JSONObject,
+        bookmarks: JSONArray,
+        history: JSONArray,
+        tabs: JSONArray,
+        ads: Int,
+        popups: Int,
+        redirects: Int,
+    ): BrowserState {
+        val request = JSONObject()
+            .put("cmd", "importLegacy")
+            .put("settings", settings)
+            .put("ads", ads)
+            .put("popups", popups)
+            .put("redirects", redirects)
+        if (bookmarks.length() > 0) request.put("bookmarks", bookmarks)
+        if (history.length() > 0) request.put("history", history)
+        if (tabs.length() > 0) request.put("tabs", tabs)
+        return parseState(ensureOk(raw(request)))
     }
 
     fun suggest(query: String, engine: String): List<String> {

@@ -38,6 +38,9 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.webkit.ProfileStore
 import androidx.webkit.ScriptHandler
 import androidx.webkit.WebSettingsCompat
@@ -47,6 +50,7 @@ import com.amz.browser.browser.BrowserChromeClient
 import com.amz.browser.browser.BrowserHost
 import com.amz.browser.browser.BrowserWebViewClient
 import com.amz.browser.download.DownloadController
+import com.amz.browser.download.DownloadHost
 import com.amz.browser.download.engine.DownloadSnapshot
 import com.amz.browser.download.engine.DownloadStatus
 import com.amz.browser.rust.BrowserState
@@ -123,16 +127,19 @@ class MainActivity : ComponentActivity(), BrowserHost {
             return
         }
         dark = resolveDark(state.settings)
-        downloadController = DownloadController(applicationContext) { message -> toast(message) }
+        downloadController = DownloadHost.get(applicationContext)
         buildUi()
         restoreSession(intent?.dataString)
+        // A previous process may have died with private tabs open. Rust never
+        // persists private tabs, so any leftover private profile is stale.
+        clearPrivateProfileIfUnused()
         warmShield()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        intent.dataString?.takeIf { it.isNotBlank() }?.let { openUrl(it) }
+        webUrlOrNull(intent.dataString)?.let { openUrl(it) }
     }
 
     override fun onPause() {
@@ -150,7 +157,7 @@ class MainActivity : ComponentActivity(), BrowserHost {
         pendingFileCallback = null
         pendingSuggestion?.let { uiHandler.removeCallbacks(it) }
         downloadDialogJob?.cancel()
-        downloadController?.shutdown()
+        // Downloads are process-scoped; keep them alive across recreation.
         uiScope.cancel()
         fullscreenView?.let { (it.parent as? ViewGroup)?.removeView(it) }
         hostTabs.values.forEach { destroyWebView(it) }
@@ -277,6 +284,20 @@ class MainActivity : ComponentActivity(), BrowserHost {
         appLayout!!.addView(bottomBar, LinearLayout.LayoutParams(MATCH, dp(56)))
 
         setContentView(root)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        appLayout?.let { layout ->
+            ViewCompat.setOnApplyWindowInsetsListener(layout) { view, insets ->
+                val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+                val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+                view.setPadding(
+                    bars.left,
+                    bars.top,
+                    bars.right,
+                    maxOf(bars.bottom, ime.bottom),
+                )
+                insets
+            }
+        }
         applySystemBars()
         refreshChrome()
     }
@@ -284,33 +305,54 @@ class MainActivity : ComponentActivity(), BrowserHost {
     private fun restoreSession(initialUrl: String?) {
         state.tabs.forEach { tab -> hostTabs.getOrPut(tab.id) { HostTab(tab.id) } }
         activeId = state.activeTabId.ifBlank { state.tabs.firstOrNull()?.id.orEmpty() }
-        if (initialUrl.isNullOrBlank()) {
+        val safeUrl = webUrlOrNull(initialUrl)
+        if (safeUrl == null) {
             showActiveTab()
         } else {
-            openUrl(initialUrl)
+            openUrl(safeUrl)
         }
         refreshChrome()
+    }
+
+    /**
+     * Keeps the start page and the active WebView in the content frame. The
+     * start page must be re-added after every switch because removeAllViews()
+     * detaches it; otherwise going Home leaves an empty frame.
+     */
+    private fun present(view: View) {
+        val frame = contentFrame ?: return
+        frame.removeAllViews()
+        val home = homeView
+        if (home != null) {
+            (home.parent as? ViewGroup)?.removeView(home)
+            frame.addView(home, FrameLayout.LayoutParams(MATCH, MATCH))
+        }
+        if (view !== home) {
+            (view.parent as? ViewGroup)?.removeView(view)
+            frame.addView(view, FrameLayout.LayoutParams(MATCH, MATCH))
+        }
     }
 
     private fun showActiveTab() {
         val tab = currentTab() ?: return
         activeId = tab.id
         val hostTab = hostTabs.getOrPut(tab.id) { HostTab(tab.id) }
-        val webView = ensureWebView(tab)
-        contentFrame?.removeAllViews()
         val url = hostTab.lastUrl.ifBlank { tab.url }
         if (url.isBlank()) {
+            homeView?.let { present(it) }
             hostTab.webView?.visibility = View.GONE
             homeView?.visibility = View.VISIBLE
             refreshHome()
             setOmniboxText("")
             progressBar?.visibility = View.GONE
         } else {
+            val webView = ensureWebView(tab)
+            if (webView != null) {
+                present(webView)
+            }
             homeView?.visibility = View.GONE
             webView?.visibility = View.VISIBLE
             if (webView != null) {
-                (webView.parent as? ViewGroup)?.removeView(webView)
-                contentFrame?.addView(webView, FrameLayout.LayoutParams(MATCH, MATCH))
                 if (!hostTab.loaded) {
                     hostTab.loaded = true
                     hostTab.lastUrl = url
@@ -384,6 +426,30 @@ class MainActivity : ComponentActivity(), BrowserHost {
                 profile.webStorage.deleteAllData()
             }
             store.deleteProfile(PRIVATE_PROFILE)
+        }
+    }
+
+    private fun clearWebsiteData() {
+        hostTabs.values.forEach { hostTab ->
+            hostTab.webView?.let { webView ->
+                runCatching {
+                    webView.clearCache(true)
+                    webView.clearFormData()
+                    webView.clearHistory()
+                }
+            }
+        }
+        runCatching {
+            CookieManager.getInstance().removeAllCookies(null)
+            android.webkit.WebStorage.getInstance().deleteAllData()
+        }
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+            runCatching {
+                ProfileStore.getInstance().getProfile(PRIVATE_PROFILE)?.let { profile ->
+                    profile.cookieManager.removeAllCookies(null)
+                    profile.webStorage.deleteAllData()
+                }
+            }
         }
     }
 
@@ -642,7 +708,6 @@ class MainActivity : ComponentActivity(), BrowserHost {
         val tab = currentTab() ?: return
         RustApi.tabUpdate(tab.id, url = "", save = true)
         hostTabs[tab.id]?.let { hostTab ->
-            hostTab.webView?.loadUrl("about:blank")
             hostTab.loaded = false
             hostTab.lastUrl = ""
             hostTab.lastTitle = "Start Page"
@@ -670,16 +735,20 @@ class MainActivity : ComponentActivity(), BrowserHost {
     }
 
     private fun openUrl(url: String) {
+        val scheme = runCatching { Uri.parse(url).scheme?.lowercase(Locale.US) }.getOrNull()
+        if (scheme != "http" && scheme != "https" && scheme != "about") {
+            toast("Unsupported link")
+            return
+        }
         val tab = currentTab() ?: return
         val hostTab = hostTabs.getOrPut(tab.id) { HostTab(tab.id) }
         RustApi.tabUpdate(tab.id, url = url, save = true)
+        val webView = ensureWebView(tab) ?: return
         hostTab.lastUrl = url
         hostTab.loaded = true
-        val webView = ensureWebView(tab) ?: return
-        contentFrame?.removeAllViews()
+        present(webView)
         homeView?.visibility = View.GONE
         webView.visibility = View.VISIBLE
-        contentFrame?.addView(webView, FrameLayout.LayoutParams(MATCH, MATCH))
         webView.loadUrl(url)
         setOmniboxText(url)
         refreshState()
@@ -765,6 +834,7 @@ class MainActivity : ComponentActivity(), BrowserHost {
         hostTab.lastUrl = url
         hostTab.loaded = true
         RustApi.tabUpdate(tabId, url = url, save = false)
+        resetReaderMode(tabId)
         if (tabId == activeId) {
             progressBar?.apply {
                 visibility = View.VISIBLE
@@ -774,8 +844,18 @@ class MainActivity : ComponentActivity(), BrowserHost {
         }
     }
 
+    /** v1.0.16 treated Reader mode as a per-document mode. */
+    private fun resetReaderMode(tabId: String) {
+        val tab = state.tabs.firstOrNull { it.id == tabId } ?: return
+        if (!tab.readerMode) return
+        RustApi.tabUpdate(tabId, reader = false, save = false)
+        state = state.copy(
+            tabs = state.tabs.map { if (it.id == tabId) it.copy(readerMode = false) else it }
+        )
+    }
+
     override fun onPageFinished(tabId: String, url: String, title: String, blockedCount: Int) {
-        val hostTab = hostTabs[tabId] ?: HostTab(tabId)
+        val hostTab = hostTabs.getOrPut(tabId) { HostTab(tabId) }
         hostTab.lastUrl = url
         hostTab.lastTitle = title
         hostTab.loaded = true
@@ -804,6 +884,7 @@ class MainActivity : ComponentActivity(), BrowserHost {
     ) {
         hostTabs[tabId]?.lastUrl = url
         RustApi.tabUpdate(tabId, url = url, save = false)
+        resetReaderMode(tabId)
         if (tabId == activeId) {
             if (omnibox?.hasFocus() != true) setOmniboxText(url)
             refreshChrome()
@@ -1364,12 +1445,7 @@ class MainActivity : ComponentActivity(), BrowserHost {
             setOnClickListener {
                 confirm("Clear browsing data?", "History, bookmarks and Shield counters will be removed.") {
                     RustApi.clearBrowsingData()
-                    activeWebView()?.let { webView ->
-                        webView.clearCache(true)
-                        webView.clearFormData()
-                        webView.clearHistory()
-                        CookieManager.getInstance().removeAllCookies(null)
-                    }
+                    clearWebsiteData()
                     refreshState()
                     refreshHome()
                     toast("Browsing data cleared")
@@ -1506,6 +1582,13 @@ class MainActivity : ComponentActivity(), BrowserHost {
     private fun currentUrl(): String =
         activeWebView()?.url?.takeIf { it.isNotBlank() && it != "about:blank" }
             ?: currentTab()?.url.orEmpty()
+
+    /** Only web links may enter the WebView from outside the app. */
+    private fun webUrlOrNull(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val scheme = runCatching { Uri.parse(raw).scheme?.lowercase(Locale.US) }.getOrNull()
+        return if (scheme == "http" || scheme == "https") raw else null
+    }
 
     private fun currentTitle(): String =
         activeWebView()?.title?.takeIf { it.isNotBlank() }

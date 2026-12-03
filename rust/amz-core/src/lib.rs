@@ -597,6 +597,81 @@ impl Core {
                     "settings": self.data.settings,
                 }))
             }
+            "importLegacy" => {
+                if let Some(settings) = request["settings"].as_object() {
+                    for (key, value) in settings {
+                        // Ignore unknown or stale v1 keys instead of failing the
+                        // whole upgrade for one setting.
+                        let _ = set_setting(&mut self.data.settings, key, value);
+                    }
+                }
+                if let Some(entries) = request["bookmarks"].as_array() {
+                    let mut seen = HashSet::new();
+                    let mut bookmarks = Vec::new();
+                    for entry in entries {
+                        let url = entry["url"].as_str().unwrap_or("").trim().to_string();
+                        if url.is_empty() || !seen.insert(url.clone()) {
+                            continue;
+                        }
+                        let title = entry["title"].as_str().unwrap_or("").trim().to_string();
+                        bookmarks.push(Bookmark {
+                            title: if title.is_empty() { url.clone() } else { title },
+                            url,
+                            created_at: entry["created_at"].as_u64().unwrap_or_else(now_ms),
+                        });
+                    }
+                    self.data.bookmarks = bookmarks;
+                }
+                if let Some(entries) = request["history"].as_array() {
+                    let mut seen = HashSet::new();
+                    let mut history = Vec::new();
+                    for entry in entries {
+                        let url = entry["url"].as_str().unwrap_or("").trim().to_string();
+                        if !is_recordable_url(&url) || !seen.insert(url.clone()) {
+                            continue;
+                        }
+                        let title = entry["title"].as_str().unwrap_or("").trim().to_string();
+                        history.push(HistoryEntry {
+                            title: if title.is_empty() { url.clone() } else { title },
+                            url,
+                            visited_at: entry["visited_at"].as_u64().unwrap_or_else(now_ms),
+                        });
+                        if history.len() >= MAX_HISTORY {
+                            break;
+                        }
+                    }
+                    self.data.history = history;
+                }
+                if let Some(entries) = request["tabs"].as_array() {
+                    let mut tabs = Vec::new();
+                    for entry in entries {
+                        let url = entry["url"].as_str().unwrap_or("").trim().to_string();
+                        let title = entry["title"].as_str().unwrap_or("").trim().to_string();
+                        tabs.push(Tab {
+                            title: if title.is_empty() {
+                                if url.is_empty() { "Start Page".to_string() } else { url.clone() }
+                            } else {
+                                title
+                            },
+                            url,
+                            ..Tab::default()
+                        });
+                    }
+                    if !tabs.is_empty() {
+                        // v1.0.16 restored the last saved tab as active.
+                        self.data.active_tab_id = tabs.last().unwrap().id.clone();
+                        self.data.tabs = tabs;
+                    }
+                }
+                self.data.shield_stats = ShieldStats {
+                    ads_blocked: request["ads"].as_u64().unwrap_or(0),
+                    popups_stopped: request["popups"].as_u64().unwrap_or(0),
+                    redirects_stopped: request["redirects"].as_u64().unwrap_or(0),
+                };
+                self.data.normalize();
+                self.save()?;
+                Ok(self.state_response())
+            }
             "resetSettings" => {
                 self.data.settings = Settings::default();
                 self.save()?;
@@ -676,8 +751,8 @@ impl Core {
 
         if is_main && is_redirect && !has_gesture && self.shield_enabled_for(shield_page) {
             if let Ok(current) = Url::parse(page_url) {
-                if same_origin(&current, &parsed) {
-                    // Same host, scheme and port is an ordinary in-site redirect.
+                if same_site_host(&current, &parsed) {
+                    // Same site is an ordinary in-site redirect.
                 } else if current.host_str().is_some() && parsed.host_str().is_some() {
                     self.data.shield_stats.redirects_stopped += 1;
                     let _ = self.save();
@@ -769,13 +844,21 @@ fn encode_query(value: &str) -> String {
     encoded
 }
 
-fn same_origin(left: &Url, right: &Url) -> bool {
-    left.scheme().eq_ignore_ascii_case(right.scheme())
-        && left
-            .host_str()
-            .unwrap_or("")
-            .eq_ignore_ascii_case(right.host_str().unwrap_or(""))
-        && left.port_or_known_default() == right.port_or_known_default()
+/// Redirect protection compares sites the way v1.0.16 did: the host decides,
+/// not the path or port. A leading `www.` is treated as the same site so
+/// example.com -> www.example.com is not mistaken for an ad redirect.
+fn same_site_host(left: &Url, right: &Url) -> bool {
+    match (normalized_host(left), normalized_host(right)) {
+        (Some(left), Some(right)) => left == right,
+        _ => false,
+    }
+}
+
+fn normalized_host(url: &Url) -> Option<String> {
+    url.host_str()
+        .map(|host| host.trim_end_matches('.').to_ascii_lowercase())
+        .map(|host| host.strip_prefix("www.").unwrap_or(&host).to_string())
+        .filter(|host| !host.is_empty())
 }
 
 fn is_local_host(url: &Url) -> bool {
@@ -1305,12 +1388,13 @@ mod tests {
     }
 
     #[test]
-    fn origins_compare_scheme_host_and_port() {
+    fn redirect_comparison_uses_the_site_host() {
         let page = Url::parse("https://example.com/a").unwrap();
-        assert!(same_origin(&page, &Url::parse("https://example.com/b").unwrap()));
-        assert!(!same_origin(&page, &Url::parse("http://example.com/b").unwrap()));
-        assert!(!same_origin(&page, &Url::parse("https://ads.example.com/b").unwrap()));
-        assert!(!same_origin(&page, &Url::parse("https://example.com:8443/b").unwrap()));
+        assert!(same_site_host(&page, &Url::parse("https://www.example.com/b").unwrap()));
+        assert!(same_site_host(&page, &Url::parse("http://example.com:8443/b").unwrap()));
+        assert!(!same_site_host(&page, &Url::parse("https://ads.example.com/b").unwrap()));
+        assert!(!same_site_host(&page, &Url::parse("https://example.net/b").unwrap()));
+        assert!(!same_site_host(&page, &Url::parse("https://notexample.com/b").unwrap()));
     }
 
     #[test]

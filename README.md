@@ -1,27 +1,66 @@
-# AMz Browser (Android — Kotlin + Jetpack Compose)
+# AMz Browser (Android — Rust core + classic Android host)
 
-Single-module, single-Activity Android browser built with Jetpack Compose, Android System WebView, DataStore Preferences, Haze Liquid Glass blur, Gyro Tilt physics, and built-in Ad Shield.
+Single-module Android browser. The browser policy and persistent state live in a
+Rust crate (`rust/amz-core`); the Android layer is a deliberately small classic
+View host around the platform WebView. There is no Compose UI, no ads, no
+analytics and no extra permissions.
 
-## Option 1: Build & Install via USB Debugging (Android Studio or CLI)
+## Architecture
 
-1. Extract this ZIP and open the `AMzBrowser-Android` folder in **Android Studio** (or install JDK 17 + Android SDK Platform 35).
-2. Enable **USB Debugging** on your Android phone (Settings → Developer options → USB debugging) and connect via USB.
-3. Run from Android Studio (**Run ▶**), or from terminal:
+| Layer | Responsibility |
+| --- | --- |
+| `rust/amz-core` | Tabs, bookmarks, history, settings, omnibox resolution, suggestions, Ad Shield matching and navigation policy. Persists one atomic JSON snapshot. |
+| `app/.../MainActivity.kt` | Classic View toolbar, start page, panels and WebView lifecycle. |
+| `app/.../browser/` | WebView client/chrome client, Shield interception and external-scheme handling. |
+| `app/.../download/` | Proven segmented, resumable download engine plus the Android MediaStore publisher. |
+| `app/.../rust/` | Typed Kotlin facade, Java JNI shim and one-time import of v1.0.16 DataStore data. |
+
+The only native entry point is:
+
+```text
+Java_com_amz_browser_rust_RustBridge_dispatch(String json) -> String json
+```
+
+`RustApi` wraps every command in typed Kotlin so no Android UI type crosses the
+JNI boundary.
+
+## Build locally
+
+Requirements: JDK 17, Android SDK 35, NDK `27.2.12479018`, Rust, `cargo-ndk`.
 
 ```bash
+# 1. Host tests for the Rust core
+cargo test --manifest-path rust/amz-core/Cargo.toml
+
+# 2. Cross-compile the native core into app/src/main/jniLibs
+rust/build-android.sh
+
+# 3. Build the APK
 gradle assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-The compiled APK will be at:
-`app/build/outputs/apk/debug/app-debug.apk`
+The APK ships `arm64-v8a`, `armeabi-v7a` and `x86_64` builds of
+`libamz_core.so`, linked with 16 KB page alignment for newer Android devices.
 
-## Option 2: Build the APK in the Cloud (No Android Studio Needed)
+## Build in the cloud
 
-1. Upload the contents of this folder to a new GitHub repository.
-2. Open the **Actions** tab and run **Build AMz Browser APK** (it also runs automatically on every push).
-3. Download the compiled `AMzBrowser-debug-apk` artifact straight to your phone and install it.
+Push to `main` or `rust-rewrite`, or run **Build AMz Browser APK** from the
+Actions tab. The workflow installs the SDK/NDK, runs the Rust tests, builds the
+native core for all three ABIs, checks the injected JavaScript and uploads
+`AMzBrowser-debug-apk`. Pushing a `v*` tag also publishes a GitHub Release.
 
-## Pluggable Slots
-- **Download Engine**: Swap `BrowserServices.downloadEngine` in `app/src/main/java/com/amz/browser/download/DownloadEngine.kt`.
-- **Card Results (Beta)**: Swap `BrowserServices.searchProvider` in `app/src/main/java/com/amz/browser/search/SearchProvider.kt`.
+## Upgrade behaviour
+
+On the first launch after upgrading from v1.0.16, the app reads the old
+`amz_browser_prefs` DataStore once and imports bookmarks, history, tabs, Shield
+counters and settings into the Rust core. The old snapshot is left untouched so
+a rollback to 1.0.16 still works. Private tabs are never written to disk.
+
+## Deliberate limits
+
+- WebView rendering, file pickers, downloads publishing and lifecycle stay in
+  Kotlin because they are Android platform APIs.
+- Network suggestions and blocklist refresh run in Rust on background threads.
+- `main` and tags through `v1.0.16` are kept untouched; the rewrite lives on the
+  `rust-rewrite` branch until device verification is complete.
