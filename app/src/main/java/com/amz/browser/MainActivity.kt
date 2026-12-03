@@ -884,7 +884,6 @@ class MainActivity : ComponentActivity(), BrowserHost {
     ) {
         hostTabs[tabId]?.lastUrl = url
         RustApi.tabUpdate(tabId, url = url, save = false)
-        resetReaderMode(tabId)
         if (tabId == activeId) {
             if (omnibox?.hasFocus() != true) setOmniboxText(url)
             refreshChrome()
@@ -1424,6 +1423,29 @@ class MainActivity : ComponentActivity(), BrowserHost {
         })
 
         container.addView(sectionLabel("Appearance"))
+        val displayName = Button(this).apply {
+            text = "Display name: ${state.settings.userName.ifBlank { "not set" }}"
+            setOnClickListener {
+                val input = EditText(this@MainActivity).apply {
+                    setSingleLine(true)
+                    setText(state.settings.userName)
+                    setHint("Your name")
+                    setTextColor(colorText())
+                    setHintTextColor(colorTextSecondary())
+                }
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Display name")
+                    .setView(input)
+                    .setPositiveButton("Save") { _, _ ->
+                        updateSetting("userName", input.text.toString().trim())
+                        refreshHome()
+                        toast("Display name saved")
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            }
+        }
+        container.addView(displayName, LinearLayout.LayoutParams(MATCH, dp(44)))
         val theme = Button(this).apply {
             text = "Theme: ${themeLabel(state.settings.themeMode)}"
             setOnClickListener {
