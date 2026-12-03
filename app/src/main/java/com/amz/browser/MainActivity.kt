@@ -128,10 +128,10 @@ class MainActivity : ComponentActivity(), BrowserHost {
         warmShield()
     }
 
-    override fun onNewIntent(intent: Intent?) {
+    override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        intent?.dataString?.takeIf { it.isNotBlank() }?.let { openUrl(it) }
+        intent.dataString?.takeIf { it.isNotBlank() }?.let { openUrl(it) }
     }
 
     override fun onDestroy() {
@@ -178,7 +178,7 @@ class MainActivity : ComponentActivity(), BrowserHost {
         }
         omnibox = AutoCompleteTextView(this).apply {
             hint = "Search or enter address"
-            singleLine = true
+            setSingleLine(true)
             textSize = 15f
             setTextColor(colorText())
             setHintTextColor(colorTextSecondary())
@@ -681,7 +681,7 @@ class MainActivity : ComponentActivity(), BrowserHost {
         showActiveTab()
     }
 
-    private fun recoverTab(tabId: String) {
+    override fun recoverTab(tabId: String) {
         val hostTab = hostTabs[tabId] ?: return
         destroyWebView(hostTab)
         if (tabId == activeId) showActiveTab()
@@ -1350,7 +1350,7 @@ class MainActivity : ComponentActivity(), BrowserHost {
         val webView = activeWebView() ?: return
         val input = EditText(this).apply {
             hint = "Find in page"
-            singleLine = true
+            setSingleLine(true)
             setTextColor(colorText())
             setHintTextColor(colorTextSecondary())
         }
