@@ -15,9 +15,11 @@ if [[ -z "${ANDROID_NDK_HOME:-}" ]]; then
   exit 1
 fi
 
+cd rust/amz-core
 cargo ndk -p 26 \
   -t arm64-v8a -t armeabi-v7a -t x86_64 \
-  -o app/src/main/jniLibs \
-  build --release --manifest-path rust/amz-core/Cargo.toml
+  -o ../../app/src/main/jniLibs \
+  build --release
 
+cd "$ROOT"
 find app/src/main/jniLibs -name 'libamz_core.so' -print | sort
